@@ -105,6 +105,14 @@ public class Installer extends ModuleInstall {
                 title = NbBundle.getMessage(this.getClass(), "Installer.tskLibErr.err");
             }
             
+            if (java.awt.GraphicsEnvironment.isHeadless()) {
+                // No display: report on the console and exit with an error code.
+                System.err.println(title + ": " + message);
+                e.printStackTrace(System.err);
+                LifecycleManager.getDefault().exit(1);
+                return;
+            }
+
             JOptionPane.showMessageDialog(
                     parentComponent,
                     message,

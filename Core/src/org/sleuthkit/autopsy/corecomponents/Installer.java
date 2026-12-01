@@ -39,6 +39,7 @@ import javax.swing.UnsupportedLookAndFeelException;
 import javax.swing.plaf.FontUIResource;
 import org.netbeans.spi.sendopts.OptionProcessor;
 import org.netbeans.swing.tabcontrol.plaf.DefaultTabbedContainerUI;
+import org.openide.LifecycleManager;
 import org.openide.modules.ModuleInstall;
 import org.openide.util.Lookup;
 import org.openide.windows.WindowManager;
@@ -113,7 +114,11 @@ public class Installer extends ModuleInstall {
         // If there were no command line options supplied then the process method will never
         // be called. 
         if (GraphicsEnvironment.isHeadless()) {
-            if (finalprocessor.getState() == CommandLineOptionProcessor.ProcessState.COMPLETED) {
+            if (finalprocessor == null) {
+                logger.log(Level.SEVERE, "Running headless but no command line option processor is available"); //NON-NLS
+                System.err.println("Autopsy is running headless (no display) but no command line options were processed.");
+                LifecycleManager.getDefault().exit(2);
+            } else if (finalprocessor.getState() == CommandLineOptionProcessor.ProcessState.COMPLETED) {
                 new CommandLineIngestManager().start();
             } else {
                 finalprocessor.addPropertyChangeListener(new PropertyChangeListener() {

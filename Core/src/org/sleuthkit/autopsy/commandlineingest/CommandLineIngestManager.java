@@ -84,7 +84,70 @@ public class CommandLineIngestManager extends CommandLineManager {
     }
 
     public void start() {
+        if (java.awt.GraphicsEnvironment.isHeadless()) {
+            mirrorConsoleOutputToFile();
+        }
         new Thread(new JobProcessingTask()).start();
+    }
+
+    /**
+     * File to which the console output of a headless run is mirrored, relative
+     * to the user directory. The Windows launcher does not attach the
+     * application to the console it was started from, so the autopsy-cli
+     * wrapper script streams this file to the console instead.
+     */
+    static final String HEADLESS_CONSOLE_LOG = "var/log/cli-console.log";
+
+    /**
+     * Mirrors System.out and System.err to the headless console log file,
+     * keeping the original streams (in case a console is attached).
+     */
+    private static void mirrorConsoleOutputToFile() {
+        try {
+            java.io.File userDir = org.openide.modules.Places.getUserDirectory();
+            if (userDir == null) {
+                return;
+            }
+            java.io.File consoleLog = new java.io.File(userDir, HEADLESS_CONSOLE_LOG);
+            java.nio.file.Files.createDirectories(consoleLog.getParentFile().toPath());
+            java.io.OutputStream fileOut = new java.io.FileOutputStream(consoleLog, false);
+            System.setOut(new java.io.PrintStream(new TeeOutputStream(System.out, fileOut), true, "UTF-8"));
+            System.setErr(new java.io.PrintStream(new TeeOutputStream(System.err, fileOut), true, "UTF-8"));
+        } catch (java.io.IOException ex) {
+            LOGGER.log(Level.WARNING, "Unable to mirror the console output of the headless run to a file", ex); //NON-NLS
+        }
+    }
+
+    /**
+     * An output stream that writes to two output streams.
+     */
+    private static final class TeeOutputStream extends java.io.OutputStream {
+
+        private final java.io.OutputStream first;
+        private final java.io.OutputStream second;
+
+        TeeOutputStream(java.io.OutputStream first, java.io.OutputStream second) {
+            this.first = first;
+            this.second = second;
+        }
+
+        @Override
+        public synchronized void write(int b) throws java.io.IOException {
+            first.write(b);
+            second.write(b);
+        }
+
+        @Override
+        public synchronized void write(byte[] b, int off, int len) throws java.io.IOException {
+            first.write(b, off, len);
+            second.write(b, off, len);
+        }
+
+        @Override
+        public synchronized void flush() throws java.io.IOException {
+            first.flush();
+            second.flush();
+        }
     }
 
     void stop() {
@@ -563,8 +626,13 @@ public class CommandLineIngestManager extends CommandLineManager {
                              * was missed.
                              */
                             while (IngestManager.getInstance().isIngestRunning()) {
-                                ingestLock.wait(60000);  // Check every minute
+                                ingestLock.wait(30000);  // Check (and report progress) every 30 seconds
+                                String progress = IngestManager.getInstance().getIngestProgressSummary();
+                                if (!progress.isEmpty()) {
+                                    System.out.println("Ingest progress: " + progress);
+                                }
                             }
+                            System.out.println("Ingest completed: " + dataSource.getPath());
 
                             LOGGER.log(Level.INFO, "Finished ingest modules analysis for {0} ", dataSource.getPath());
                             IngestJob.ProgressSnapshot jobSnapshot = ingestJob.getSnapshot();

@@ -1044,6 +1044,32 @@ public class IngestManager implements IngestProgressSnapshotProvider {
     }
 
     /**
+     * Gets a one line, human readable summary of the progress of the running
+     * ingest jobs, e.g., for printing by command line (headless) runs.
+     *
+     * @return The summary, or an empty string if no ingest job is running.
+     */
+    public String getIngestProgressSummary() {
+        StringBuilder summary = new StringBuilder();
+        for (IngestJobProgressSnapshot snapshot : getIngestJobSnapshots()) {
+            if (summary.length() > 0) {
+                summary.append(" | ");
+            }
+            long elapsedSeconds = Math.max(0, (snapshot.getSnapshotTime() - snapshot.getJobStartTime()) / 1000);
+            summary.append(String.format("%s: %d/%d files analyzed, %d queued, %d running, %d artifact tasks queued, tier %s, %02d:%02d:%02d elapsed",
+                    snapshot.getDataSource(),
+                    snapshot.getFilesProcessed(),
+                    snapshot.getFilesEstimated(),
+                    snapshot.getFileQueueSize() + snapshot.getDirQueueSize() + snapshot.getRootQueueSize() + snapshot.getStreamingQueueSize(),
+                    snapshot.getRunningListSize(),
+                    snapshot.getDataArtifactTasksQueueSize() + snapshot.getAnalysisResultTasksQueueSize(),
+                    snapshot.getCurrentIngestModuleTier(),
+                    elapsedSeconds / 3600, (elapsedSeconds / 60) % 60, elapsedSeconds % 60));
+        }
+        return summary.toString();
+    }
+
+    /**
      * Gets snapshots of the state of all running ingest jobs.
      *
      * @return A list of ingest job state snapshots.
