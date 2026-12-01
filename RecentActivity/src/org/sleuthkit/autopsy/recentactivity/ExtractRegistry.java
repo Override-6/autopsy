@@ -58,7 +58,12 @@ import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
 import java.nio.file.Path;
 import java.util.AbstractMap;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.ArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.List;
 import java.util.Collection;
 import java.util.Collections;
@@ -350,6 +355,94 @@ class ExtractRegistry extends Extract {
             logger.log(Level.SEVERE, null, ex);
         }
 
+        /*
+         * RegRipper is by far the slowest part and runs as a separate process
+         * for each registry file. They are started together, the largest first,
+         * and the results are then parsed one registry file after the other in
+         * the order of the list, as before: the SAM file has to be parsed
+         * before the others, which use what it tells about the users.
+         */
+        Map<Long, Future<RegRipperRun>> runs = new HashMap<>();
+        ExecutorService pool = Executors.newFixedThreadPool(getRegRipperThreadCount(allRegistryFiles.size()),
+                new ThreadFactoryBuilder().setNameFormat("RA-regripper-%d").setDaemon(true).build()); //NON-NLS
+        try {
+            List<AbstractFile> largestFirst = new ArrayList<>(allRegistryFiles);
+            largestFirst.sort((a, b) -> Long.compare(b.getSize(), a.getSize()));
+            for (AbstractFile regFile : largestFirst) {
+                runs.put(regFile.getId(), pool.submit(() -> runRegRipper(regFile, ingestJobId)));
+            }
+            analyzeRegRipperRuns(allRegistryFiles, runs, logFile, ingestJobId);
+        } finally {
+            pool.shutdownNow();
+            try {
+                if (logFile != null) {
+                    logFile.close();
+                }
+            } catch (IOException ex) {
+                logger.log(Level.SEVERE, null, ex);
+            }
+        }
+    }
+
+    /**
+     * @return The number of RegRipper processes to run at the same time.
+     */
+    private static int getRegRipperThreadCount(int registryFiles) {
+        return Math.max(1, Math.min(registryFiles, Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 4))));
+    }
+
+    /** The copy of a registry file and what RegRipper made of it. */
+    private class RegRipperRun {
+
+        final File localCopy;
+        final String localPath;
+        final RegOutputFiles outputFiles;
+        final boolean copyFailed;
+
+        RegRipperRun(File localCopy, String localPath, RegOutputFiles outputFiles, boolean copyFailed) {
+            this.localCopy = localCopy;
+            this.localPath = localPath;
+            this.outputFiles = outputFiles;
+            this.copyFailed = copyFailed;
+        }
+    }
+
+    /**
+     * Copies a registry file and runs RegRipper on the copy. Runs on a thread of
+     * the pool, so it only reports problems to be reported by the caller.
+     */
+    private RegRipperRun runRegRipper(AbstractFile regFile, long ingestJobId) {
+        String regFileName = regFile.getName();
+        long regFileId = regFile.getId();
+        // Several registry files have the same name, such as NTUSER.DAT, so each has a folder.
+        File folder = new File(RAImageIngestModule.getRATempPath(currentCase, "reg", ingestJobId) + File.separator + regFileId);
+        folder.mkdirs();
+        String regFileNameLocal = folder.getPath() + File.separator + regFileName;
+        String outputPathBase = RAImageIngestModule.getRAOutputPath(currentCase, "reg", ingestJobId) + File.separator + regFileName + "-regripper-" + Long.toString(regFileId); //NON-NLS
+        File regFileNameLocalFile = new File(regFileNameLocal);
+        try {
+            ContentUtils.writeToFile(regFile, regFileNameLocalFile, context::dataSourceIngestIsCancelled);
+        } catch (ReadContentInputStreamException ex) {
+            logger.log(Level.WARNING, String.format("Error reading registry file '%s' (id=%d).",
+                    regFile.getName(), regFileId), ex); //NON-NLS
+            return new RegRipperRun(regFileNameLocalFile, regFileNameLocal, null, true);
+        } catch (IOException ex) {
+            logger.log(Level.SEVERE, String.format("Error writing temp registry file '%s' for registry file '%s' (id=%d).",
+                    regFileNameLocal, regFile.getName(), regFileId), ex); //NON-NLS
+            return new RegRipperRun(regFileNameLocalFile, regFileNameLocal, null, true);
+        }
+        if (context.dataSourceIngestIsCancelled()) {
+            return new RegRipperRun(regFileNameLocalFile, regFileNameLocal, null, false);
+        }
+        logger.log(Level.INFO, "{0}- Now getting registry information from {1}", new Object[]{getDisplayName(), regFileNameLocal}); //NON-NLS
+        return new RegRipperRun(regFileNameLocalFile, regFileNameLocal, ripRegistryFile(regFileNameLocal, outputPathBase), false);
+    }
+
+    /**
+     * Parses the output of RegRipper for each registry file, in the order of the
+     * list, and creates the results.
+     */
+    private void analyzeRegRipperRuns(List<AbstractFile> allRegistryFiles, Map<Long, Future<RegRipperRun>> runs, FileWriter logFile, long ingestJobId) {
         for (AbstractFile regFile : allRegistryFiles) {
             if (context.dataSourceIngestIsCancelled()) {
                 return;
@@ -357,21 +450,22 @@ class ExtractRegistry extends Extract {
 
             String regFileName = regFile.getName();
             long regFileId = regFile.getId();
-            String regFileNameLocal = RAImageIngestModule.getRATempPath(currentCase, "reg", ingestJobId) + File.separator + regFileName;
-            String outputPathBase = RAImageIngestModule.getRAOutputPath(currentCase, "reg", ingestJobId) + File.separator + regFileName + "-regripper-" + Long.toString(regFileId); //NON-NLS
-            File regFileNameLocalFile = new File(regFileNameLocal);
+            RegRipperRun run;
             try {
-                ContentUtils.writeToFile(regFile, regFileNameLocalFile, context::dataSourceIngestIsCancelled);
-            } catch (ReadContentInputStreamException ex) {
-                logger.log(Level.WARNING, String.format("Error reading registry file '%s' (id=%d).",
-                        regFile.getName(), regFileId), ex); //NON-NLS
+                run = runs.get(regFileId).get();
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (ExecutionException ex) {
+                logger.log(Level.SEVERE, String.format("Error running RegRipper on registry file '%s' (id=%d).", regFileName, regFileId), ex.getCause()); //NON-NLS
                 this.addErrorMessage(
                         NbBundle.getMessage(this.getClass(), "ExtractRegistry.analyzeRegFiles.errMsg.errWritingTemp",
                                 this.getDisplayName(), regFileName));
                 continue;
-            } catch (IOException ex) {
-                logger.log(Level.SEVERE, String.format("Error writing temp registry file '%s' for registry file '%s' (id=%d).",
-                        regFileNameLocal, regFile.getName(), regFileId), ex); //NON-NLS
+            }
+            String regFileNameLocal = run.localPath;
+            File regFileNameLocalFile = run.localCopy;
+            if (run.copyFailed) {
                 this.addErrorMessage(
                         NbBundle.getMessage(this.getClass(), "ExtractRegistry.analyzeRegFiles.errMsg.errWritingTemp",
                                 this.getDisplayName(), regFileName));
@@ -390,9 +484,8 @@ class ExtractRegistry extends Extract {
                 logger.log(Level.SEVERE, null, ex);
             }
 
-            logger.log(Level.INFO, "{0}- Now getting registry information from {1}", new Object[]{getDisplayName(), regFileNameLocal}); //NON-NLS
-            RegOutputFiles regOutputFiles = ripRegistryFile(regFileNameLocal, outputPathBase);
-            if (context.dataSourceIngestIsCancelled()) {
+            RegOutputFiles regOutputFiles = run.outputFiles;
+            if (regOutputFiles == null || context.dataSourceIngestIsCancelled()) {
                 break;
             }
 
@@ -442,6 +535,7 @@ class ExtractRegistry extends Extract {
             }
             // delete the hive
             regFileNameLocalFile.delete();
+            regFileNameLocalFile.getParentFile().delete();
         }
         
         // RA can be run on non-window images. We are going to assume that
@@ -452,13 +546,6 @@ class ExtractRegistry extends Extract {
             osInfo.createOSInfo();
         }
 
-        try {
-            if (logFile != null) {
-                logFile.close();
-            }
-        } catch (IOException ex) {
-            logger.log(Level.SEVERE, null, ex);
-        }
     }
 
     /**
@@ -551,7 +638,9 @@ class ExtractRegistry extends Extract {
             processBuilder.directory(regRipperHomeDir.toFile()); // RegRipper 2.8 has to be run from its own directory
             processBuilder.redirectOutput(new File(outputFile));
             processBuilder.redirectError(new File(errFile));
-            ExecUtil.execute(processBuilder, new DataSourceIngestModuleProcessTerminator(context, true));
+            // It is on the critical path of ingest, and it is a single thread that would
+            // otherwise get a fraction of a processor while the ingest threads are busy.
+            ExecUtil.executeWithRaisedPriority(processBuilder, new DataSourceIngestModuleProcessTerminator(context, true));
         } catch (IOException ex) {
             logger.log(Level.SEVERE, String.format("Error running RegRipper on %s", hiveFilePath), ex); //NON-NLS
             this.addErrorMessage(NbBundle.getMessage(this.getClass(), "ExtractRegistry.execRegRip.errMsg.failedAnalyzeRegFile", this.getDisplayName(), hiveFilePath));

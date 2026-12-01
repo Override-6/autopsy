@@ -60,7 +60,8 @@ abstract class Extract {
     protected final Case currentCase;
     protected final SleuthkitCase tskCase;
     private static final Logger logger = Logger.getLogger(Extract.class.getName());
-    private final ArrayList<String> errorMessages = new ArrayList<>();
+    // Extractors may add messages from several threads.
+    private final List<String> errorMessages = Collections.synchronizedList(new ArrayList<>());
     private final String displayName;
     protected boolean dataFound = false;
     private final IngestJobContext context;

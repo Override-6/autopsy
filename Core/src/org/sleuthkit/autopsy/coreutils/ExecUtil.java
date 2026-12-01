@@ -205,6 +205,33 @@ public final class ExecUtil {
     }
 
     /**
+     * Runs a process like execute(ProcessBuilder, ProcessTerminator) does, but
+     * on Windows at a slightly higher priority (above normal). For a process
+     * that is on the critical path of a job and would otherwise get little
+     * processor time while many threads of the application are busy. Only the
+     * scheduling changes. If the priority cannot be set, the process runs at
+     * the normal one.
+     *
+     * @param processBuilder A process builder used to configure and construct
+     *                       the process to be run.
+     * @param terminator     The terminator.
+     *
+     * @return The exit value of the process.
+     *
+     * @throws SecurityException If a security manager exists and vetoes any
+     *                           aspect of running the process.
+     * @throws IOException       If an error occurs while executing or
+     *                           terminating the process.
+     */
+    public static int executeWithRaisedPriority(ProcessBuilder processBuilder, ProcessTerminator terminator) throws SecurityException, IOException {
+        Process process = processBuilder.start();
+        if (SystemUtils.IS_OS_WINDOWS && !Win32Process.setAboveNormalPriority(process)) {
+            logger.log(Level.INFO, "Could not raise the priority of {0}, it runs at the normal one", processBuilder.command().get(0)); //NON-NLS
+        }
+        return waitForTermination(processBuilder.command().get(0), process, ExecUtil.DEFAULT_TERMINATION_CHECK_INTERVAL, ExecUtil.DEFAULT_TERMINATION_CHECK_INTERVAL_UNITS, terminator);
+    }
+
+    /**
      * Runs a process using a custom termination check interval and a process
      * terminator.
      *

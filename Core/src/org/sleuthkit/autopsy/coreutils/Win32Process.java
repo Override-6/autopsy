@@ -98,6 +98,30 @@ public class Win32Process {
     }
 
     /**
+     * Raises the priority class of a process a little, from normal to above
+     * normal. This uses the handle that Java keeps for the process, which is
+     * not closed here.
+     *
+     * @param process A Java Process object.
+     *
+     * @return True if the priority was set.
+     */
+    static boolean setAboveNormalPriority(Process process) {
+        if (!process.getClass().getName().equals("java.lang.Win32Process") // NON-NLS
+                && !process.getClass().getName().equals("java.lang.ProcessImpl")) { // NON-NLS
+            return false;
+        }
+        try {
+            Field f = process.getClass().getDeclaredField("handle"); // NON-NLS
+            f.setAccessible(true);
+            WinNT.HANDLE processHandle = new WinNT.HANDLE(Pointer.createConstant(f.getLong(process)));
+            return Kernel32.INSTANCE.SetPriorityClass(processHandle, Kernel32.ABOVE_NORMAL_PRIORITY_CLASS);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            return false;
+        }
+    }
+
+    /**
      * Kill the process. Note that this does not kill children.
      */
     public void terminate() {

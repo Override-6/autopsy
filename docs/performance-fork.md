@@ -357,6 +357,37 @@ processors were above 85%, and that phase was no shorter. Why is not explained
 yet. The last part of ingest was found to be the registry analysis of Recent
 Activity (the next section).
 
+## 14. The registry analysis ran one file after the other, and starved
+
+**Problem.** After the changes before it, the last part of ingest to finish was
+the Windows Registry Analyzer of Recent Activity, which took 180 to 195 s. It
+ran RegRipper, an external program, on nine registry files one after the other
+(two runs each for most: a short list of plugins and the full list). The SOFTWARE
+file, the last but one, only started 50 s into ingest, and its full run, one
+process that runs 153 plugins in turn, took 141 s. Alone on a quiet machine the
+same run takes 67 s: while the ingest threads keep all processors busy, a single
+process gets a fraction of one.
+
+**Change.** The copy of each registry file and the RegRipper runs now start
+together, the largest file first, up to four at a time (each file in a folder of
+its own, since four files are called NTUSER.DAT). Parsing the output and creating
+the results are unchanged: they run one file after the other, in the same order,
+with the SAM file first because the others use what it tells about the users. The
+RegRipper processes also run at the above normal priority class on Windows, set
+with JNA on the process Java started; if that fails they run as before.
+
+**Measured.** Complete run, same image, without report: 291 s before; 275 s with
+the parallel start; 267 s with the higher priority too. The registry analysis took
+193, 182 and 162 s. The case contents are the same each time (compared record by
+record, ignoring thumbnail times and ID numbers).
+
+**Not done.** RegRipper's full run for SOFTWARE is mostly two plugins (`tasks` and
+`comautoapproval`, about 24 s each). Running the plugins as separate processes,
+four at a time, took 43 s instead of 66 s on a quiet machine and gave the same
+text, apart from two places in which a plugin prints a changing number (two plain
+runs differ there too). It was not built: it would add complexity for about 30 to
+40 s, and the tool and its plugins are unchanged.
+
 ## Known issues
 
 - Module run times of data source modules that run at the same time can be
