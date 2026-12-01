@@ -53,6 +53,7 @@ public class DataSourceIntegrityIngestModule implements DataSourceIngestModule {
 
     private static final Logger logger = Logger.getLogger(DataSourceIntegrityIngestModule.class.getName());
     private static final long DEFAULT_CHUNK_SIZE = 32 * 1024;
+    private static final int CHUNKS_PER_BLOCK = 32;
     private static final IngestServices services = IngestServices.getInstance();
 
     private final boolean computeHashes;
@@ -65,6 +66,15 @@ public class DataSourceIntegrityIngestModule implements DataSourceIngestModule {
     DataSourceIntegrityIngestModule(DataSourceIntegrityIngestSettings settings) {
         computeHashes = settings.shouldComputeHashes();
         verifyHashes = settings.shouldVerifyHashes();
+    }
+
+    /**
+     * The number of threads that read the image: a third of the processors,
+     * from 2 to 6. Reading is the slow part, but the file ingest threads need
+     * the processors too.
+     */
+    private static int getReaderCount() {
+        return Math.max(2, Math.min(6, Runtime.getRuntime().availableProcessors() / 3));
     }
 
     @NbBundle.Messages({
@@ -215,38 +225,36 @@ public class DataSourceIntegrityIngestModule implements DataSourceIngestModule {
                         "DataSourceIntegrityIngestModule.process.startingImg",
                         imgName)));
 
-        // Set up the progress bar
-        statusHelper.switchToDeterminate(totalChunks);
+        // The image is read in blocks of this many chunks, by several threads at
+        // once, while one thread for each hash type takes the blocks in order.
+        // A single thread that read and then hashed each chunk waited for the
+        // decompression of the image, which is most of the work.
+        long blockSize = chunkSize * CHUNKS_PER_BLOCK;
+        int totalBlocks = (int) Math.ceil((double) size / (double) blockSize);
+        statusHelper.switchToDeterminate(totalBlocks);
 
-        // Read in byte size chunks and update the hash value with the data.
-        byte[] data = new byte[(int) chunkSize];
-        int read;
-        for (int i = 0; i < totalChunks; i++) {
-            if (context.dataSourceIngestIsCancelled()) {
+        List<MessageDigest> digests = new ArrayList<>();
+        for (HashData struct : hashDataList) {
+            digests.add(struct.digest);
+        }
+        try {
+            boolean finished = ParallelBlockHasher.hash(
+                    (buffer, offset, length) -> img.read(buffer, offset, length),
+                    size, (int) blockSize, digests, getReaderCount(),
+                    context::dataSourceIngestIsCancelled,
+                    blocksDone -> statusHelper.progress((int) blocksDone));
+            if (!finished) {
                 return ProcessResult.OK;
             }
-            try {
-                read = img.read(data, i * chunkSize, chunkSize);
-            } catch (TskCoreException ex) {
-                String msg = NbBundle.getMessage(this.getClass(),
-                        "DataSourceIntegrityIngestModule.process.errReadImgAtChunk", imgName, i);
-                services.postMessage(IngestMessage.createMessage(MessageType.ERROR, DataSourceIntegrityModuleFactory.getModuleName(), msg));
-                logger.log(Level.SEVERE, msg, ex);
-                return ProcessResult.ERROR;
-            }
-
-            // Only update with the read bytes.
-            if (read == chunkSize) {
-                for (HashData struct : hashDataList) {
-                    struct.digest.update(data);
-                }
-            } else {
-                byte[] subData = Arrays.copyOfRange(data, 0, read);
-                for (HashData struct : hashDataList) {
-                    struct.digest.update(subData);
-                }
-            }
-            statusHelper.progress(i);
+        } catch (ParallelBlockHasher.BlockReadException ex) {
+            String msg = NbBundle.getMessage(this.getClass(),
+                    "DataSourceIntegrityIngestModule.process.errReadImgAtChunk", imgName, ex.getBlockIndex() * CHUNKS_PER_BLOCK);
+            services.postMessage(IngestMessage.createMessage(MessageType.ERROR, DataSourceIntegrityModuleFactory.getModuleName(), msg));
+            logger.log(Level.SEVERE, msg, ex);
+            return ProcessResult.ERROR;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return ProcessResult.OK;
         }
 
         // Produce the final hashes

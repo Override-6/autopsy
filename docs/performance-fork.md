@@ -296,6 +296,37 @@ they leave out much of the native work and are not seconds.
 - Other processes: Windows Defender about 470 CPU seconds, the search indexer
   about 130, RegRipper about 120.
 
+## 12. The integrity check read the image on one thread
+
+**Problem.** After the other changes, the data source integrity check took
+nearly all of ingest (about 246 s of 252 s). It reads the whole image, computes
+the MD5 and SHA-1 hashes and compares them with those stored in the E01 file.
+Run alone, with every other module off, it took 164 s and kept exactly one
+processor busy, while the disk delivered only 60 to 90 MB/s. Computing the two
+hashes takes about 58 s on one thread (655 and 1,650 MB/s), so the rest was
+reading and decompressing the image, done one 32 KB chunk after another.
+
+**Change.** The image is read in blocks of 1 MB (32 chunks) by several threads
+at once, two to six depending on the processor count. Each hash type has a thread
+of its own that takes the blocks in order, so MD5 and SHA-1 are computed at the
+same time. At most four blocks per reader thread are in memory. Cancelling and
+read errors stop all of the threads; the error message names the chunk as
+before.
+
+**Measured.** Alone: 164 s before, 49 s after, with the same hashes (they match
+those stored in the image). In a complete run, ingest took 189 s instead of
+246 s and the run 283 s (4:43) instead of 345 s. One run each. Case contents
+are the same as before apart from thumbnail times, ID numbers and one object
+of a type that appeared with the newer Sleuth Kit.
+
+**Checked.** A test program compares the hashes with those of a single thread
+for sizes around block boundaries, one to 16 readers, reads that finish in
+random order, failing reads, cancelling and interrupts, and checks that no
+threads are left over and that memory stays within the limit (22 checks).
+
+**What is left.** Ingest now ends when the file analysis ends, not when the
+integrity check ends.
+
 ## Known issues
 
 - Module run times of data source modules that run at the same time can be
