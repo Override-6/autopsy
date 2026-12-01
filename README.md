@@ -116,16 +116,15 @@ suite.
 |---|---|---|
 | Autopsy 4.23.1 (2 file ingest threads by default) | 63 min 45 s | |
 | This fork, first optimization stage | 31 min 32 s | 2.0 times faster |
-| This fork, current | **4 min 43 s** | **13.5 times faster** |
+| This fork, current | **4 min 9 s** | **15 times faster** |
 
 | Step | 4.23.1 | Current |
 |---|---|---|
-| Adding the image, with source type detection | 5 min 21 s | 48 s |
-| Ingest | 56 min 41 s | 3 min 9 s |
+| Adding the image, with source type detection | 5 min 21 s | 51 s |
+| Ingest | 56 min 41 s | 2 min 33 s |
 
-The step times are from the run before the last change (section 12 of the notes), which
-shortened ingest and the run. Another run of almost the same code, under worse
-conditions, took 6 min 34 s.
+The step times are from the last run (sections 12 to 15 of the notes). Another run
+of the earlier code, under worse conditions, took 6 min 34 s.
 
 The current run found the same numbers of files, hashes, typed, extracted and
 carved files and central repository entries as 4.23.1, and the same type for
