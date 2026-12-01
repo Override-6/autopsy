@@ -32,6 +32,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.logging.Level;
@@ -112,6 +113,18 @@ abstract class Extract {
      */
     List<String> getErrorMessages() {
         return Collections.unmodifiableList(errorMessages);
+    }
+
+    /**
+     * Sorts files by folder and name. The order in which the case database
+     * returns files is not defined, and where only the first of several equal
+     * items becomes a result, it decides which file the result is attached to.
+     *
+     * @param files The files to sort.
+     */
+    static void sortByPath(List<AbstractFile> files) {
+        files.sort(Comparator.comparing((AbstractFile file) -> file.getParentPath() + file.getName())
+                .thenComparingLong(AbstractFile::getId));
     }
 
     /**

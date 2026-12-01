@@ -22,6 +22,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -109,7 +110,8 @@ public final class FilesSet implements Serializable {
         this.description = (description != null ? description : "");
         this.ignoreKnownFiles = ignoreKnownFiles;
         this.ignoreUnallocatedSpace = ignoreUnallocatedSpace;
-        this.rules = rules == null ? Collections.emptyMap() : new HashMap<>(rules);
+        // In the order given: the first rule that matches a file names the match.
+        this.rules = rules == null ? Collections.emptyMap() : new LinkedHashMap<>(rules);
         
         divideInclusiveExclusive();
     }
@@ -118,8 +120,8 @@ public final class FilesSet implements Serializable {
      * Divides rules into inclusive and exclusive rules setting object fields.
      */
     private void divideInclusiveExclusive() {
-        Map<String, Rule> inclusiveRules = new HashMap<>();
-        Map<String, Rule> exclusiveRules = new HashMap<>();
+        Map<String, Rule> inclusiveRules = new LinkedHashMap<>();
+        Map<String, Rule> exclusiveRules = new LinkedHashMap<>();
         if (this.rules != null) {
             for (Entry<String, Rule> ruleEntry : this.rules.entrySet()) {
                 if (ruleEntry.getValue().isExclusive()) {
@@ -196,7 +198,7 @@ public final class FilesSet implements Serializable {
      * @return A map of set membership rule names to rules, possibly empty.
      */
     public Map<String, Rule> getRules() {
-        return new HashMap<>(this.rules);
+        return new LinkedHashMap<>(this.rules);
     }
     
     

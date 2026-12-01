@@ -92,6 +92,8 @@ class RecentDocumentsByLnk extends Extract {
         }
 
         dataFound = true;
+        // Only the first shortcut with a name and target becomes a result.
+        sortByPath(recentFiles);
         List<BlackboardArtifact> bbartifacts = new ArrayList<>();
         HashMap<String, String> recentFileMap = new HashMap<>();
         for (AbstractFile recentFile : recentFiles) {

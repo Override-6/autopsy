@@ -94,7 +94,9 @@ How these problems were found, with measurements:
 
 **Fixes**
 - Registry and shell bag times shifted by the local UTC offset; jump list
-  accented characters and 1970 dates; several smaller bugs.
+  accented characters and 1970 dates; results that varied
+  between runs (Brotli file types, interesting item names, which copy of a
+  shortcut got a result); several smaller bugs.
 
 ## Performance
 
@@ -107,18 +109,19 @@ suite.
 |---|---|---|
 | Autopsy 4.23.1 (2 file ingest threads by default) | 63 min 45 s | |
 | This fork, first optimization stage | 31 min 32 s | 2.0 times faster |
-| This fork, current | **6 min 34 s** | **9.7 times faster** |
+| This fork, current | **5 min 47 s** | **11 times faster** |
 
 | Step | 4.23.1 | Current |
 |---|---|---|
 | Adding the image, with source type detection | 5 min 21 s | 48 s |
-| Ingest | 56 min 41 s | 4 min 42 s |
+| Ingest | 56 min 41 s | 4 min 9 s |
+
+Another run of almost the same code, under worse conditions, took 6 min 34 s.
 
 The current run found the same numbers of files, hashes, typed, extracted and
-carved files and central repository entries as 4.23.1. A few results differ
-because of fixes, and **one known defect remains**: 10 compressed browser cache
-files lost their Brotli file type. Step times, test conditions, every
-difference and known issues are in
+carved files and central repository entries as 4.23.1, and the same type for
+every file. The remaining differences between the two case databases, mostly
+from bugs fixed here, are listed with step times and test conditions in
 [docs/performance-fork.md](docs/performance-fork.md#7-a-complete-run).
 
 ## Status

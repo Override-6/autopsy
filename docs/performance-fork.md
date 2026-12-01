@@ -147,41 +147,64 @@ seconds.
 
 | Step | Autopsy 4.23.1 | First stage of this fork | Current |
 |---|---|---|---|
-| Starting, creating the case, exiting | 1:41 | 0:46 | 0:57 |
+| Starting, creating the case, exiting | 1:41 | 0:46 | 0:45 |
 | Detecting the source type, adding the image | 5:21 | 3:36 | 0:48 |
-| Starting ingest | 0:02 | 0:05 | 0:08 |
-| Ingest | 56:41 | 27:05 | 4:42 |
-| **Total** | **63:45** | **31:32** | **6:34** |
+| Starting ingest | 0:02 | 0:05 | 0:05 |
+| Ingest | 56:41 | 27:05 | 4:09 |
+| **Total** | **63:45** | **31:32** | **5:47** |
 
-Within ingest, Recent Activity finished after 26:10, 17:13 and 3:25. The data
-source integrity check, which took 4:41 in the current run, finished last, so
-it now determines how long ingest takes. Generating the HTML report took 3
-more seconds in the current run; the others did not generate one.
+Within ingest, Recent Activity finished after 26:10, 17:13 and 3:06. The data
+source integrity check, which took about 4:08 in the current run, finished
+last, so it now determines how long ingest takes. Generating the HTML report
+took 2 more seconds in the current run; the others did not generate one.
 
-Conditions: the first line of the table is calculated as the total minus the
-other lines, and rounding can make lines differ by a second. For the current run,
-the laptop was on mains power with a low battery, its power plan limited the
-processor to 99%, and thread dumps and some development ran alongside. The
-conditions of the older runs were not recorded. The current build was a local
-one, with the changed classes placed into an existing distribution.
+The first line of the table is calculated as the total minus the other lines,
+and rounding can make lines differ by a second. For the current run, the laptop
+was on mains power and its power plan limited the processor to 99%. An earlier
+run of almost the same code, with a nearly empty battery and some development
+work going on beside it, took 6:34, so expect differences of this size between
+runs. The conditions of the older runs were not recorded. The current build was
+a local one, with the changed classes placed into an existing distribution.
 
 **Results compared with Autopsy 4.23.1.** The numbers of files, MD5 hashes,
 files with a type, extracted files, carved files and Central Repository entries
-are the same. Differences:
+are the same, and so is the MIME type of every file. The two case databases
+were also compared record by record, leaving object IDs out. The differences:
 
-- Four extracted jump list files now have their accented names right, 13 near
-  1970 access dates are gone, and 4 more "associated object" results link to
-  the pages whose names are now right. These come from fixes in this fork.
-- **A defect:** 10 of 20 files in the Edge cache that should have the type
-  `application/x-brotli` have `application/octet-stream`. See below.
+| Difference | Cause |
+|---|---|
+| 4 jump list files have other names, and 4 more "associated object" results | Accented names are now read correctly, so they link to their files (fix) |
+| Near 1970 access times are gone from recent document results | Shortcuts without a time no longer get one (fix) |
+| 8 shell bag and 11 installed program results, and 19 timeline events, are exactly one hour later | Time zone fix; their other values are equal |
+| 7 "encryption suspected" results have a score that differs by at most 0.000059 | Same files; most likely the fixed off by one in the entropy calculation |
+| 1 recent document result is attached to another jump list's copy of the same shortcut | Only one result is kept for equal shortcuts; the files are now taken in path order |
+| 96 thumbnail files have other times | They are given the time of the run, as before |
+| One more report, and different object IDs in some descriptions | This run generated a report; IDs depend on the order of work |
+
+The contents of the HTML report were not checked.
+
+## 8. Results that depended on timing or chance
+
+Comparing the case databases showed three results that could differ between
+runs. All three are fixed.
+
+- **Brotli files lost their type** in 10 of 20 cases. Recent Activity sets
+  `application/x-brotli` on compressed browser cache files, while file type
+  detection, holding a copy of the record read earlier, later saved "unknown"
+  over it. The ingest pipeline saves in batches of up to 500 files, which makes
+  that window long. The Sleuth Kit no longer lets `application/octet-stream`
+  replace a type (see its document).
+- **The name of an interesting item** could vary. The rules for remote
+  management programs list `quickassist.exe` twice, under two names. The first
+  matching rule names the result, but rules were kept in a hash map keyed by
+  random identifiers. They now keep the order of the file. This also happens in
+  upstream Autopsy. Settings that were saved earlier keep the order they have.
+- **Which file got a recent document result** depended on the order in which
+  the database returned files, since only the first of several equal shortcuts
+  becomes a result. Recent Activity now sorts jump lists and shortcuts by path.
 
 ## Known issues
 
-- **Brotli files can lose their type.** Recent Activity sets
-  `application/x-brotli` on compressed browser cache files. File type detection
-  then appears to overwrite it with `application/octet-stream` when both work
-  on the file at about the same time (inferred from the code, the order was not
-  observed).
 - **`--generateReports` needs a report profile** named `CommandLineIngest`
   (or the one named in the option), which is made in the desktop application's
   Options panel. A new installation has none.

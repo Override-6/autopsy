@@ -144,6 +144,7 @@ final class ExtractJumpLists extends Extract {
             logger.log(Level.WARNING, "Unable to find jumplist files.", ex); //NON-NLS
             return jumpListFiles;  // No need to continue
         }
+        sortByPath(jumpListFiles);
 
         for (AbstractFile jumpListFile : jumpListFiles) {
 

@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedSet;
@@ -448,7 +449,7 @@ public final class FilesSetDefsPanel extends IngestModuleGlobalSettingsPanel imp
         } while (option == JOptionPane.OK_OPTION && !panel.isValidDefinition());
 
         if (option == JOptionPane.OK_OPTION) {
-            Map<String, FilesSet.Rule> rules = new HashMap<>();
+            Map<String, FilesSet.Rule> rules = new LinkedHashMap<>();
             if (selectedSet != null) {
                 // Interesting file sets are immutable for thread safety,
                 // so editing a files set definition is a replacement operation.
@@ -509,7 +510,7 @@ public final class FilesSetDefsPanel extends IngestModuleGlobalSettingsPanel imp
             // so editing a files set rule definition is a replacement
             // operation. Preserve the existing rules from the set being edited.
             FilesSet selectedSet = this.setsList.getSelectedValue();
-            Map<String, FilesSet.Rule> rules = new HashMap<>(selectedSet.getRules());
+            Map<String, FilesSet.Rule> rules = new LinkedHashMap<>(selectedSet.getRules());
 
             // Remove the "old" rule definition and add the new/edited
             // definition.
@@ -1087,7 +1088,7 @@ public final class FilesSetDefsPanel extends IngestModuleGlobalSettingsPanel imp
         // operation. Preserve the existing rules from the set being
         // edited, except for the deleted rule.
         FilesSet oldSet = this.setsList.getSelectedValue();
-        Map<String, FilesSet.Rule> rules = new HashMap<>(oldSet.getRules());
+        Map<String, FilesSet.Rule> rules = new LinkedHashMap<>(oldSet.getRules());
         FilesSet.Rule selectedRule = this.rulesList.getSelectedValue();
         rules.remove(selectedRule.getUuid());
         this.replaceFilesSet(oldSet, oldSet, rules);

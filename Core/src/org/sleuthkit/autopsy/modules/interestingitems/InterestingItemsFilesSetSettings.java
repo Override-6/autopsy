@@ -28,6 +28,7 @@ import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.logging.Level;
@@ -479,7 +480,7 @@ class InterestingItemsFilesSetSettings implements Serializable {
         }
 
         // Read the set membership rules, if any.
-        Map<String, FilesSet.Rule> rules = new HashMap<>();
+        Map<String, FilesSet.Rule> rules = new LinkedHashMap<>();
         NodeList allRuleElems = setElem.getChildNodes();
         for (int j = 0; j < allRuleElems.getLength(); ++j) {
             if (allRuleElems.item(j) instanceof Element) {  //All the children we need to parse here are elements
