@@ -256,8 +256,9 @@ final class StringsTextExtractor implements TextExtractor {
                         curStringLen += tempStringLen;
                         stringAtBufBoundary = false;
                     }
-                    //reset temp
-                    tempString = new StringBuilder();
+                    //reset temp (reuse the builder: this runs for nearly
+                    //every byte of binary content)
+                    tempString.setLength(0);
                     tempStringLen = 0;
                 }
                 newCurLen = curStringLen + tempStringLen;

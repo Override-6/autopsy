@@ -18,8 +18,11 @@
  */
 package org.sleuthkit.autopsy.directorytree;
 
+import java.sql.SQLException;
 import java.util.List;
 import java.util.logging.Level;
+import org.sleuthkit.autopsy.casemodule.Case;
+import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.openide.nodes.Children;
 import org.sleuthkit.autopsy.datamodel.DirectoryNode;
@@ -43,6 +46,9 @@ import org.sleuthkit.datamodel.BlackboardArtifact.ARTIFACT_TYPE;
 import org.sleuthkit.datamodel.Content;
 import org.sleuthkit.datamodel.Directory;
 import org.sleuthkit.datamodel.LayoutFile;
+import org.sleuthkit.datamodel.SleuthkitCase;
+import org.sleuthkit.datamodel.TskCoreException;
+import org.sleuthkit.datamodel.TskData;
 import org.sleuthkit.datamodel.TskException;
 import org.sleuthkit.datamodel.Volume;
 
@@ -112,6 +118,34 @@ class DirectoryTreeFilterChildren extends FilterNode.Children {
      */
     private static boolean isLeafDirectory(DirectoryNode node) {
         Directory dir = node.getLookup().lookup(Directory.class);
+        if (dir == null) {
+            return true;
+        }
+
+        /*
+         * Determine whether the directory has a child that is a (non-dot)
+         * directory, or a child that itself has visible content children
+         * (child files, or email/message artifacts, as defined by
+         * AbstractContentNode.contentHasVisibleContentChildren()), with a single
+         * query that stops at the first match, instead of loading every child
+         * of the directory (which can be thousands of files) to find out.
+         */
+        String query = "SELECT co.obj_id FROM tsk_objects co JOIN tsk_files cf ON cf.obj_id = co.obj_id"
+                + " WHERE co.par_obj_id = " + dir.getId()
+                + " AND ((cf.type = " + TskData.TSK_DB_FILES_TYPE_ENUM.FS.getFileType()
+                + " AND cf.meta_type = " + TskData.TSK_FS_META_TYPE_ENUM.TSK_FS_META_TYPE_DIR.getValue()
+                + " AND cf.name <> '.' AND cf.name <> '..')"
+                + " OR EXISTS (SELECT 1 FROM tsk_objects g WHERE g.par_obj_id = cf.obj_id AND g.type = " + TskData.ObjectType.ABSTRACTFILE.getObjectType() + ")"
+                + " OR EXISTS (SELECT 1 FROM blackboard_artifacts a WHERE a.obj_id = cf.obj_id AND a.artifact_type_id IN ("
+                + ARTIFACT_TYPE.TSK_EMAIL_MSG.getTypeID() + ", " + ARTIFACT_TYPE.TSK_MESSAGE.getTypeID() + ")))"
+                + " LIMIT 1"; //NON-NLS
+        try (SleuthkitCase.CaseDbQuery dbQuery = Case.getCurrentCaseThrows().getSleuthkitCase().executeQuery(query)) {
+            return !dbQuery.getResultSet().next();
+        } catch (TskCoreException | SQLException | NoCurrentCaseException ex) {
+            Logger.getLogger(DirectoryTreeFilterChildren.class.getName())
+                    .log(Level.WARNING, "Error querying for directory children, falling back to loading the children", ex); //NON-NLS
+        }
+
         boolean ret = true;
         try {
             for (Content c : dir.getChildren()) {

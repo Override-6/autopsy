@@ -36,7 +36,7 @@ import org.apache.tika.metadata.TikaCoreProperties;
 import org.apache.tika.metadata.Metadata;
 import org.apache.tika.parser.AutoDetectParser;
 import org.apache.tika.parser.ParseContext;
-import org.apache.tika.sax.BodyContentHandler;
+
 import org.openide.util.NbBundle.Messages;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
@@ -58,6 +58,7 @@ import org.sleuthkit.datamodel.TskCoreException;
 import org.sleuthkit.datamodel.TskData;
 import org.xml.sax.ContentHandler;
 import org.xml.sax.SAXException;
+import org.xml.sax.helpers.DefaultHandler;
 
 /**
  * File ingest module to detect encryption and password protection.
@@ -77,6 +78,7 @@ final class EncryptionDetectionFileIngestModule extends FileIngestModuleAdapter 
     private static final String MIME_TYPE_PDF = "application/pdf";
 
     private static final String[] FILE_IGNORE_LIST = {"hiberfile.sys", "pagefile.sys"};
+    private static final AutoDetectParser TIKA_PARSER = new AutoDetectParser();
 
     private final IngestServices services = IngestServices.getInstance();
     private final Logger logger = services.getLogger(EncryptionDetectionModuleFactory.getModuleName());
@@ -286,11 +288,18 @@ final class EncryptionDetectionFileIngestModule extends FileIngestModuleAdapter 
                 try {
                     in = new ReadContentInputStream(file);
                     bin = new BufferedInputStream(in);
-                    ContentHandler handler = new BodyContentHandler(-1);
+                    /*
+                     * Only whether the parse throws an
+                     * EncryptedDocumentException matters, so the extracted
+                     * text is discarded as it is produced instead of being
+                     * buffered in memory in its entirety, and the (thread
+                     * safe) parser is shared instead of being created, with
+                     * its parser discovery, for every file.
+                     */
+                    ContentHandler handler = new DefaultHandler();
                     Metadata metadata = new Metadata();
                     metadata.add(TikaCoreProperties.RESOURCE_NAME_KEY, file.getName());
-                    AutoDetectParser parser = new AutoDetectParser();
-                    parser.parse(bin, handler, metadata, new ParseContext());
+                    TIKA_PARSER.parse(bin, handler, metadata, new ParseContext());
                 } catch (EncryptedDocumentException ex) {
                     /*
                      * File is determined to be password protected.

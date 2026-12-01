@@ -56,7 +56,14 @@ public class TextExtractorFactory {
      */
     public static TextExtractor getExtractor(Content content, Lookup context) throws NoTextExtractorFound {
         if (content instanceof AbstractFile) {
-            for (TextExtractor extractor : getFileExtractors((AbstractFile) content, context)) {
+            /*
+             * Create the extractors one at a time, in priority order, and stop
+             * at the first one that supports the file, instead of creating
+             * (and configuring) all of them for every file.
+             */
+            for (java.util.function.Function<AbstractFile, TextExtractor> constructor : FILE_EXTRACTOR_CONSTRUCTORS) {
+                TextExtractor extractor = constructor.apply((AbstractFile) content);
+                extractor.setExtractionSettings(context);
                 if (extractor.isSupported()) {
                     return extractor;
                 }
@@ -79,27 +86,14 @@ public class TextExtractorFactory {
     }
 
     /**
-     * Initializes, orders, and returns all file extractors that can read
-     * AbstractFile instances.
-     *
-     * @param content AbstractFile content
-     * @param context Lookup containing extractor configurations
-     *
-     * @return List of all extractors in priority order. Not all will support the passed in content.   @@@ PERHAPS ONLY SUPPORTED SHOULD BE RETURNED
+     * Constructors of the extractors that can read AbstractFile instances, in
+     * priority order.
      */
-    private static List<TextExtractor> getFileExtractors(AbstractFile content, Lookup context) {
-        List<TextExtractor> fileExtractors = Arrays.asList(
-                new TextFileExtractor(content),
-                new HtmlTextExtractor(content),
-                new SqliteTextExtractor(content),
-                new TikaTextExtractor(content));   /// This should go last to ensure the more specific ones are picked first. 
-
-        fileExtractors.forEach((fileExtractor) -> {
-            fileExtractor.setExtractionSettings(context);
-        });
-
-        return fileExtractors;
-    }
+    private static final List<java.util.function.Function<AbstractFile, TextExtractor>> FILE_EXTRACTOR_CONSTRUCTORS = Arrays.asList(
+            TextFileExtractor::new,
+            HtmlTextExtractor::new,
+            SqliteTextExtractor::new,
+            TikaTextExtractor::new); // This should go last to ensure the more specific ones are picked first.
 
     /**
      * Returns a TextExtractor containing the Content text.

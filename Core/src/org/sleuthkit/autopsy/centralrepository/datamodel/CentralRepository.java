@@ -518,6 +518,25 @@ public interface CentralRepository {
     List<String> getListCasesHavingArtifactInstancesKnownBad(CorrelationAttributeInstance.Type aType, String value) throws CentralRepoException, CorrelationAttributeNormalizationException;
 
     /**
+     * Gets the distinct (normalized) values of the instances of a correlation
+     * attribute type that are marked as known bad, provided there are not too
+     * many of them. Used to avoid querying the central repository for every
+     * value during ingest when (as usual) few values are notable.
+     *
+     * @param aType     The correlation attribute type.
+     * @param maxValues The maximum number of values to load.
+     *
+     * @return The values, or null if there are more than maxValues of them or
+     *         the implementation does not support this query.
+     *
+     * @throws CentralRepoException If there is an error querying the central
+     *                              repository.
+     */
+    default java.util.Set<String> getKnownBadValues(CorrelationAttributeInstance.Type aType, int maxValues) throws CentralRepoException {
+        return null;
+    }
+
+    /**
      * Gets list of distinct case display names, where each case has 1+ Artifact
      * Instance matching eamArtifact.
      *

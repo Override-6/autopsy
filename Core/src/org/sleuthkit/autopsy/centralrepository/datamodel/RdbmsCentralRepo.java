@@ -76,6 +76,7 @@ abstract class RdbmsCentralRepo implements CentralRepository {
     private int bulkArtifactsCount;
     protected int bulkArtifactsThreshold;
     private final Map<String, Collection<CorrelationAttributeInstance>> bulkArtifacts;
+    private final Object bulkWriteLock = new Object();
     private static final int CASE_CACHE_TIMEOUT = 5;
     private static final int DATA_SOURCE_CACHE_TIMEOUT = 5;
     private static final int ACCOUNTS_CACHE_TIMEOUT = 5;
@@ -1533,7 +1534,7 @@ abstract class RdbmsCentralRepo implements CentralRepository {
                     String sql
                             = "SELECT count(*) FROM (SELECT DISTINCT case_id FROM " //Get all distinct cases with a matching value in the corresponding table from the central repository.
                             + tableName
-                            + " WHERE value=? AS "
+                            + " WHERE value=?) AS "
                             + tableName
                             + "_other_case_count";
                     preparedStatement = conn.prepareStatement(sql);
@@ -1641,16 +1642,21 @@ abstract class RdbmsCentralRepo implements CentralRepository {
             throw new CentralRepoException("Correlation type is null");
         }
 
+        String tableName = CentralRepoDbUtil.correlationTypeToInstanceTableName(eamArtifact.getCorrelationType());
+        boolean thresholdReached;
         synchronized (bulkArtifacts) {
-            if (bulkArtifacts.get(CentralRepoDbUtil.correlationTypeToInstanceTableName(eamArtifact.getCorrelationType())) == null) {
-                bulkArtifacts.put(CentralRepoDbUtil.correlationTypeToInstanceTableName(eamArtifact.getCorrelationType()), new ArrayList<>());
-            }
-            bulkArtifacts.get(CentralRepoDbUtil.correlationTypeToInstanceTableName(eamArtifact.getCorrelationType())).add(eamArtifact);
+            bulkArtifacts.computeIfAbsent(tableName, name -> new ArrayList<>()).add(eamArtifact);
             bulkArtifactsCount++;
+            thresholdReached = (bulkArtifactsCount >= bulkArtifactsThreshold);
+        }
 
-            if (bulkArtifactsCount >= bulkArtifactsThreshold) {
-                commitAttributeInstancesBulk();
-            }
+        /*
+         * The batch is written outside of the lock that guards adding to it,
+         * so the other ingest threads can keep adding instances while the
+         * batch insert is executed.
+         */
+        if (thresholdReached) {
+            commitAttributeInstancesBulk();
         }
     }
 
@@ -1667,18 +1673,48 @@ abstract class RdbmsCentralRepo implements CentralRepository {
      */
     @Override
     public void commitAttributeInstancesBulk() throws CentralRepoException {
-        List<CorrelationAttributeInstance.Type> artifactTypes = getDefinedCorrelationTypes();
+        /*
+         * Take the pending instances while holding the lock that guards adding
+         * to the batch, then write them holding only the (separate) write
+         * lock, which serializes the batch inserts.
+         */
+        Map<String, Collection<CorrelationAttributeInstance>> pendingArtifacts = new HashMap<>();
+        synchronized (bulkArtifacts) {
+            if (bulkArtifactsCount == 0) {
+                return;
+            }
+            for (Map.Entry<String, Collection<CorrelationAttributeInstance>> entry : bulkArtifacts.entrySet()) {
+                if (!entry.getValue().isEmpty()) {
+                    pendingArtifacts.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+                    entry.getValue().clear();
+                }
+            }
+            bulkArtifactsCount = 0;
+        }
 
+        synchronized (bulkWriteLock) {
+            writeAttributeInstancesBulk(pendingArtifacts);
+        }
+    }
+
+    /**
+     * Writes a batch of correlation attribute instances to the central
+     * repository. If the write fails, the instances that were not written are
+     * returned to the pending batch, as before this method was split out of
+     * commitAttributeInstancesBulk().
+     *
+     * @param pendingArtifacts The instances, by instance table name. Tables
+     *                         are removed from the map as they are written.
+     *
+     * @throws CentralRepoException If there is an error writing the batch.
+     */
+    private void writeAttributeInstancesBulk(Map<String, Collection<CorrelationAttributeInstance>> pendingArtifacts) throws CentralRepoException {
         Connection conn = connect();
         PreparedStatement bulkPs = null;
 
         try {
-            synchronized (bulkArtifacts) {
-                if (bulkArtifactsCount == 0) {
-                    return;
-                }
-
-                for (String tableName : bulkArtifacts.keySet()) {
+            {
+                for (String tableName : new ArrayList<>(pendingArtifacts.keySet())) {
 
                     String sql
                             = "INSERT INTO "
@@ -1688,9 +1724,10 @@ abstract class RdbmsCentralRepo implements CentralRepository {
                             + "(SELECT id FROM data_sources WHERE datasource_obj_id=? AND case_id=? LIMIT 1), ?, ?, ?, ?, ?) "
                             + getConflictClause();
 
+                    CentralRepoDbUtil.closeStatement(bulkPs);
                     bulkPs = conn.prepareStatement(sql);
 
-                    Collection<CorrelationAttributeInstance> eamArtifacts = bulkArtifacts.get(tableName);
+                    Collection<CorrelationAttributeInstance> eamArtifacts = pendingArtifacts.get(tableName);
                     for (CorrelationAttributeInstance eamArtifact : eamArtifacts) {
 
                         if (!eamArtifact.getCorrelationValue().isEmpty()) {
@@ -1746,20 +1783,36 @@ abstract class RdbmsCentralRepo implements CentralRepository {
                     }
 
                     bulkPs.executeBatch();
-                    bulkArtifacts.get(tableName).clear();
+                    pendingArtifacts.remove(tableName);
                 }
 
                 TimingMetric timingMetric = HealthMonitor.getTimingMetric("Central Repository: Bulk insert");
                 HealthMonitor.submitTimingMetric(timingMetric);
-
-                // Reset state
-                bulkArtifactsCount = 0;
             }
         } catch (SQLException ex) {
+            returnUnwrittenArtifacts(pendingArtifacts);
             throw new CentralRepoException("Error inserting bulk artifacts.", ex); // NON-NLS
+        } catch (CentralRepoException ex) {
+            returnUnwrittenArtifacts(pendingArtifacts);
+            throw ex;
         } finally {
             CentralRepoDbUtil.closeStatement(bulkPs);
             CentralRepoDbUtil.closeConnection(conn);
+        }
+    }
+
+    /**
+     * Returns correlation attribute instances that could not be written back
+     * to the pending batch so that they are retried by the next commit.
+     *
+     * @param unwrittenArtifacts The instances, by instance table name.
+     */
+    private void returnUnwrittenArtifacts(Map<String, Collection<CorrelationAttributeInstance>> unwrittenArtifacts) {
+        synchronized (bulkArtifacts) {
+            for (Map.Entry<String, Collection<CorrelationAttributeInstance>> entry : unwrittenArtifacts.entrySet()) {
+                bulkArtifacts.computeIfAbsent(entry.getKey(), name -> new ArrayList<>()).addAll(entry.getValue());
+                bulkArtifactsCount += entry.getValue().size();
+            }
         }
     }
 
@@ -2166,6 +2219,34 @@ abstract class RdbmsCentralRepo implements CentralRepository {
      *
      * @throws CentralRepoException
      */
+    @Override
+    public Set<String> getKnownBadValues(CorrelationAttributeInstance.Type aType, int maxValues) throws CentralRepoException {
+        String tableName = CentralRepoDbUtil.correlationTypeToInstanceTableName(aType);
+        String sql = "SELECT DISTINCT value FROM " + tableName + " WHERE known_status=?";
+        Set<String> values = new java.util.HashSet<>();
+        Connection conn = connect();
+        PreparedStatement preparedStatement = null;
+        ResultSet resultSet = null;
+        try {
+            preparedStatement = conn.prepareStatement(sql);
+            preparedStatement.setByte(1, TskData.FileKnown.BAD.getFileKnownValue());
+            resultSet = preparedStatement.executeQuery();
+            while (resultSet.next()) {
+                if (values.size() >= maxValues) {
+                    return null;
+                }
+                values.add(resultSet.getString("value"));
+            }
+        } catch (SQLException ex) {
+            throw new CentralRepoException("Error getting known bad values.", ex); // NON-NLS
+        } finally {
+            CentralRepoDbUtil.closeResultSet(resultSet);
+            CentralRepoDbUtil.closeStatement(preparedStatement);
+            CentralRepoDbUtil.closeConnection(conn);
+        }
+        return values;
+    }
+
     @Override
     public List<String> getListCasesHavingArtifactInstancesKnownBad(CorrelationAttributeInstance.Type aType, String value) throws CentralRepoException, CorrelationAttributeNormalizationException {
 

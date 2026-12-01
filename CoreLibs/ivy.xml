@@ -61,6 +61,8 @@
         <!-- for viewers -->
         <dependency conf="autopsy_core->default" org="org.freedesktop.gstreamer" name="gst1-java-core" rev="1.4.0"/>
         <dependency conf="autopsy_core->default" org="net.java.dev.jna" name="jna-platform" rev="5.18.1"/>
+        <!-- Pin jna to the version listed in nbproject/project.xml; other dependencies pull in a newer jna transitively. -->
+        <dependency conf="autopsy_core->default" org="net.java.dev.jna" name="jna" rev="5.18.1" force="true"/>
         
         <!-- for file search -->
         <dependency conf="autopsy_core->default" org="com.github.lgooddatepicker" name="LGoodDatePicker" rev="11.2.1"/>

@@ -29,7 +29,9 @@ import java.util.List;
 import java.util.Queue;
 import java.util.TreeSet;
 import java.util.concurrent.BlockingDeque;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,6 +70,38 @@ final class IngestTasksScheduler {
     private final IngestTaskTrackingQueue fileIngestTasksQueue;
     private final IngestTaskTrackingQueue artifactIngestTasksQueue;
     private final IngestTaskTrackingQueue resultIngestTasksQueue;
+
+    /*
+     * The file ingest threads' queue is kept between these watermarks (per
+     * file ingest thread). Refilling starts when the queue drops below the low
+     * watermark and stops at the high watermark, so that the file ingest
+     * threads almost never find the queue empty while a directory is being
+     * expanded.
+     */
+    private static final int FILE_QUEUE_LOW_WATERMARK_PER_THREAD = 4;
+    private static final int FILE_QUEUE_HIGH_WATERMARK_PER_THREAD = 16;
+
+    /*
+     * Only one thread at a time expands upstream file tasks (which requires
+     * case database queries). The expansion is done WITHOUT holding the
+     * scheduler's monitor, so other ingest threads can keep taking, completing
+     * and scheduling tasks while it runs.
+     */
+    private final AtomicBoolean fileQueueRefillInProgress = new AtomicBoolean(false);
+
+    /*
+     * The number of outstanding (scheduled but not yet completed or discarded)
+     * ingest tasks of all kinds, by ingest job ID. A job has no entry when it
+     * has no outstanding tasks. This replaces scanning every task queue to
+     * determine whether the tasks for a job are completed.
+     *
+     * Every transition of a task from one stage to another adjusts the count
+     * by the NET change in a single atomic operation (e.g., a directory task
+     * that is expanded into N child tasks and is itself discarded adjusts the
+     * count by N - 1), so the count can never transiently reach zero while
+     * work for the job remains.
+     */
+    private final ConcurrentHashMap<Long, Long> outstandingTasksByJob = new ConcurrentHashMap<>();
 
     /**
      * Gets the ingest tasks scheduler singleton that creates ingest tasks for
@@ -149,9 +183,11 @@ final class IngestTasksScheduler {
     synchronized void scheduleDataSourceIngestTask(IngestJobExecutor executor) {
         if (!executor.isCancelled()) {
             DataSourceIngestTask task = new DataSourceIngestTask(executor);
+            adjustOutstandingTasks(executor.getIngestJobId(), 1);
             try {
                 dataSourceIngestTasksQueue.putLast(task);
             } catch (InterruptedException ex) {
+                adjustOutstandingTasks(executor.getIngestJobId(), -1);
                 IngestTasksScheduler.logger.log(Level.INFO, String.format("Ingest tasks scheduler interrupted while blocked adding a task to the data source level ingest task queue (ingest job ID={%d)", executor.getIngestJobId()), ex);
                 Thread.currentThread().interrupt();
             }
@@ -172,22 +208,41 @@ final class IngestTasksScheduler {
      *                 then all of the files from the data source are candidates
      *                 for scheduling.
      */
-    synchronized void scheduleFileIngestTasks(IngestJobExecutor executor, Collection<AbstractFile> files) {
-        if (!executor.isCancelled()) {
-            Collection<AbstractFile> candidateFiles;
-            if (files.isEmpty()) {
-                candidateFiles = getTopLevelFiles(executor.getDataSource());
-            } else {
-                candidateFiles = files;
+    void scheduleFileIngestTasks(IngestJobExecutor executor, Collection<AbstractFile> files) {
+        if (executor.isCancelled()) {
+            return;
+        }
+        /*
+         * Gather and filter the candidate files without holding the
+         * scheduler's monitor; this requires case database queries.
+         */
+        Collection<AbstractFile> candidateFiles;
+        if (files.isEmpty()) {
+            candidateFiles = getTopLevelFiles(executor.getDataSource());
+        } else {
+            candidateFiles = files;
+        }
+        List<FileIngestTask> tasks = new ArrayList<>(candidateFiles.size());
+        for (AbstractFile file : candidateFiles) {
+            FileIngestTask task = new FileIngestTask(executor, file);
+            if (IngestTasksScheduler.shouldEnqueueFileTask(task)) {
+                tasks.add(task);
             }
-            for (AbstractFile file : candidateFiles) {
-                FileIngestTask task = new FileIngestTask(executor, file);
-                if (IngestTasksScheduler.shouldEnqueueFileTask(task)) {
-                    topLevelFileIngestTasksQueue.add(task);
+        }
+        synchronized (this) {
+            int added = 0;
+            for (FileIngestTask task : tasks) {
+                if (topLevelFileIngestTasksQueue.add(task)) {
+                    added++;
                 }
             }
-            refillFileIngestTasksQueue();
+            adjustOutstandingTasks(executor.getIngestJobId(), added);
         }
+        /*
+         * The caller is responsible for checking for job/tier completion (this
+         * method is called while the ingest job executor is starting a tier).
+         */
+        refillFileIngestTasksQueue(false);
     }
 
     /**
@@ -201,8 +256,11 @@ final class IngestTasksScheduler {
      *                 processing by the executor's ingest module pipelines.
      * @param files    A list of file object IDs for the streamed files.
      */
-    synchronized void scheduleStreamedFileIngestTasks(IngestJobExecutor executor, List<Long> fileIds) {
-        if (!executor.isCancelled()) {
+    void scheduleStreamedFileIngestTasks(IngestJobExecutor executor, List<Long> fileIds) {
+        if (executor.isCancelled()) {
+            return;
+        }
+        synchronized (this) {
             for (long id : fileIds) {
                 /*
                  * Create the file ingest task. Note that we do not do the
@@ -214,8 +272,9 @@ final class IngestTasksScheduler {
                 FileIngestTask task = new FileIngestTask(executor, id);
                 streamedFileIngestTasksQueue.add(task);
             }
-            refillFileIngestTasksQueue();
+            adjustOutstandingTasks(executor.getIngestJobId(), fileIds.size());
         }
+        refillFileIngestTasksQueue(false);
     }
 
     /**
@@ -232,7 +291,7 @@ final class IngestTasksScheduler {
      *                 processing by the executor's ingest module pipelines.
      * @param files    The files.
      */
-    synchronized void scheduleHighPriorityFileIngestTasks(IngestJobExecutor executor, Collection<AbstractFile> files) {
+    void scheduleHighPriorityFileIngestTasks(IngestJobExecutor executor, Collection<AbstractFile> files) {
         if (!executor.isCancelled()) {
             /*
              * Put the files directly into the queue for the file ingest
@@ -240,14 +299,18 @@ final class IngestTasksScheduler {
              * added to the queue for the ingest threads BEFORE the other queued
              * tasks because the use case for this method is scheduling new
              * carved or derived files from a high priority task that is already
-             * in progress.
+             * in progress. The file ingest tasks queue is thread safe, so the
+             * scheduler's monitor is not needed (or held while the file filter
+             * queries the case database).
              */
             for (AbstractFile file : files) {
                 FileIngestTask fileTask = new FileIngestTask(executor, file);
                 if (shouldEnqueueFileTask(fileTask)) {
+                    adjustOutstandingTasks(executor.getIngestJobId(), 1);
                     try {
                         fileIngestTasksQueue.putFirst(fileTask);
                     } catch (InterruptedException ex) {
+                        adjustOutstandingTasks(executor.getIngestJobId(), -1);
                         DataSource dataSource = executor.getDataSource();
                         logger.log(Level.WARNING, String.format("Interrupted while enqueuing file tasks for %s (data source object ID = %d)", dataSource.getName(), dataSource.getId()), ex); //NON-NLS
                         Thread.currentThread().interrupt();
@@ -269,7 +332,7 @@ final class IngestTasksScheduler {
      *                 the task can pass its target item to the executor for
      *                 processing by the executor's ingest module pipelines.
      */
-    synchronized void scheduleDataArtifactIngestTasks(IngestJobExecutor executor) {
+    void scheduleDataArtifactIngestTasks(IngestJobExecutor executor) {
         if (!executor.isCancelled()) {
             Blackboard blackboard = Case.getCurrentCase().getSleuthkitCase().getBlackboard();
             try {
@@ -293,7 +356,7 @@ final class IngestTasksScheduler {
      *                 the task can pass its target item to the executor for
      *                 processing by the executor's ingest module pipelines.
      */
-    synchronized void scheduleAnalysisResultIngestTasks(IngestJobExecutor executor) {
+    void scheduleAnalysisResultIngestTasks(IngestJobExecutor executor) {
         if (!executor.isCancelled()) {
             Blackboard blackboard = Case.getCurrentCase().getSleuthkitCase().getBlackboard();
             try {
@@ -320,13 +383,15 @@ final class IngestTasksScheduler {
      *                  empty, then all of the data artifacts from the data
      *                  source will be scheduled.
      */
-    synchronized void scheduleDataArtifactIngestTasks(IngestJobExecutor executor, List<DataArtifact> artifacts) {
+    void scheduleDataArtifactIngestTasks(IngestJobExecutor executor, List<DataArtifact> artifacts) {
         if (!executor.isCancelled()) {
             for (DataArtifact artifact : artifacts) {
                 DataArtifactIngestTask task = new DataArtifactIngestTask(executor, artifact);
+                adjustOutstandingTasks(executor.getIngestJobId(), 1);
                 try {
                     artifactIngestTasksQueue.putLast(task);
                 } catch (InterruptedException ex) {
+                    adjustOutstandingTasks(executor.getIngestJobId(), -1);
                     DataSource dataSource = executor.getDataSource();
                     logger.log(Level.WARNING, String.format("Interrupted while enqueuing data artifact tasks for %s (data source object ID = %d)", dataSource.getName(), dataSource.getId()), ex); //NON-NLS
                     Thread.currentThread().interrupt();
@@ -350,13 +415,15 @@ final class IngestTasksScheduler {
      *                 empty, then all of the data artifacts from the data
      *                 source will be scheduled.
      */
-    synchronized void scheduleAnalysisResultIngestTasks(IngestJobExecutor executor, List<AnalysisResult> results) {
+    void scheduleAnalysisResultIngestTasks(IngestJobExecutor executor, List<AnalysisResult> results) {
         if (!executor.isCancelled()) {
             for (AnalysisResult result : results) {
                 AnalysisResultIngestTask task = new AnalysisResultIngestTask(executor, result);
+                adjustOutstandingTasks(executor.getIngestJobId(), 1);
                 try {
                     resultIngestTasksQueue.putLast(task);
                 } catch (InterruptedException ex) {
+                    adjustOutstandingTasks(executor.getIngestJobId(), -1);
                     DataSource dataSource = executor.getDataSource();
                     logger.log(Level.WARNING, String.format("Interrupted while enqueuing analysis results tasks for %s (data source object ID = %d)", dataSource.getName(), dataSource.getId()), ex); //NON-NLS
                     Thread.currentThread().interrupt();
@@ -372,8 +439,9 @@ final class IngestTasksScheduler {
      *
      * @param task The completed task.
      */
-    synchronized void notifyTaskCompleted(DataSourceIngestTask task) {
+    void notifyTaskCompleted(DataSourceIngestTask task) {
         dataSourceIngestTasksQueue.taskCompleted(task);
+        adjustOutstandingTasks(task.getIngestJobExecutor().getIngestJobId(), -1);
     }
 
     /**
@@ -382,9 +450,10 @@ final class IngestTasksScheduler {
      *
      * @param task The completed task.
      */
-    synchronized void notifyTaskCompleted(FileIngestTask task) {
+    void notifyTaskCompleted(FileIngestTask task) {
         fileIngestTasksQueue.taskCompleted(task);
-        refillFileIngestTasksQueue();
+        adjustOutstandingTasks(task.getIngestJobExecutor().getIngestJobId(), -1);
+        refillFileIngestTasksQueue(true);
     }
 
     /**
@@ -393,8 +462,9 @@ final class IngestTasksScheduler {
      *
      * @param task The completed task.
      */
-    synchronized void notifyTaskCompleted(DataArtifactIngestTask task) {
+    void notifyTaskCompleted(DataArtifactIngestTask task) {
         artifactIngestTasksQueue.taskCompleted(task);
+        adjustOutstandingTasks(task.getIngestJobExecutor().getIngestJobId(), -1);
     }
 
     /**
@@ -403,26 +473,43 @@ final class IngestTasksScheduler {
      *
      * @param task The completed task.
      */
-    synchronized void notifyTaskCompleted(AnalysisResultIngestTask task) {
+    void notifyTaskCompleted(AnalysisResultIngestTask task) {
         resultIngestTasksQueue.taskCompleted(task);
+        adjustOutstandingTasks(task.getIngestJobExecutor().getIngestJobId(), -1);
     }
 
     /**
      * Queries the task scheduler to determine whether or not all of the ingest
      * tasks for an ingest job have been completed.
      *
-     * @param executor The ingest job executor.
+     * @param ingestJobId The ingest job ID.
      *
      * @return True or false.
      */
-    synchronized boolean currentTasksAreCompleted(Long ingestJobId) {
-        return !(dataSourceIngestTasksQueue.hasTasksForJob(ingestJobId)
-                || hasTasksForJob(topLevelFileIngestTasksQueue, ingestJobId)
-                || hasTasksForJob(batchedFileIngestTasksQueue, ingestJobId)
-                || hasTasksForJob(streamedFileIngestTasksQueue, ingestJobId)
-                || fileIngestTasksQueue.hasTasksForJob(ingestJobId)
-                || artifactIngestTasksQueue.hasTasksForJob(ingestJobId)
-                || resultIngestTasksQueue.hasTasksForJob(ingestJobId));
+    boolean currentTasksAreCompleted(Long ingestJobId) {
+        return !outstandingTasksByJob.containsKey(ingestJobId);
+    }
+
+    /**
+     * Atomically adjusts the outstanding tasks count for an ingest job by a
+     * (net) delta. The entry for the job is removed when the count reaches
+     * zero.
+     *
+     * @param ingestJobId The ingest job ID.
+     * @param delta       The net change in the number of outstanding tasks.
+     */
+    private void adjustOutstandingTasks(long ingestJobId, long delta) {
+        if (delta == 0) {
+            return;
+        }
+        outstandingTasksByJob.compute(ingestJobId, (id, count) -> {
+            long newCount = (count == null ? 0 : count) + delta;
+            if (newCount < 0) {
+                logger.log(Level.WARNING, String.format("Outstanding ingest task count for ingest job %d went negative (%d)", id, newCount)); //NON-NLS
+                newCount = 0;
+            }
+            return newCount == 0 ? null : newCount;
+        });
     }
 
     /**
@@ -445,9 +532,10 @@ final class IngestTasksScheduler {
      * @param ingestJobId The ingest job ID.
      */
     synchronized void cancelPendingFileTasksForIngestJob(long ingestJobId) {
-        removeTasksForJob(topLevelFileIngestTasksQueue, ingestJobId);
-        removeTasksForJob(batchedFileIngestTasksQueue, ingestJobId);
-        removeTasksForJob(streamedFileIngestTasksQueue, ingestJobId);
+        int removed = removeTasksForJob(topLevelFileIngestTasksQueue, ingestJobId);
+        removed += removeTasksForJob(batchedFileIngestTasksQueue, ingestJobId);
+        removed += removeTasksForJob(streamedFileIngestTasksQueue, ingestJobId);
+        adjustOutstandingTasks(ingestJobId, -removed);
     }
 
     /**
@@ -501,108 +589,157 @@ final class IngestTasksScheduler {
      * Refills the file ingest tasks queue consumed by the ingest manager's file
      * ingest threads with tasks from the upstream file task scheduling queues
      * (streamed and batch). Files from the streamed file ingest tasks queue are
-     * prioritized. Applies the file filter for the ingest job and attempts to
-     * move as many tasks as there are ingest threads.
-     */
-    synchronized private void refillFileIngestTasksQueue() {
-        try {
-            takeFromStreamingFileTasksQueue();
-            takeFromBatchTasksQueues();
-        } catch (InterruptedException ex) {
-            IngestTasksScheduler.logger.log(Level.INFO, "Ingest tasks scheduler interrupted while blocked adding a task to the file level ingest task queue", ex);
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Moves tasks from the upstream streamed file ingest tasks queue into the
-     * file ingest tasks queue consumed by the ingest manager's file ingest
-     * threads. Applies the file filter for the ingest job and attempts to move
-     * as many tasks as there are ingest threads.
-     */
-    synchronized private void takeFromStreamingFileTasksQueue() throws InterruptedException {
-        while (fileIngestTasksQueue.isEmpty()) {
-            int taskCount = 0;
-            while (taskCount < IngestManager.getInstance().getNumberOfFileIngestThreads()) {
-                final FileIngestTask streamingTask = streamedFileIngestTasksQueue.poll();
-                if (streamingTask == null) {
-                    return; // No streaming tasks are queued right now
-                }
-                if (shouldEnqueueFileTask(streamingTask)) {
-                    fileIngestTasksQueue.putLast(streamingTask);
-                    taskCount++;
-                }
-            }
-        }
-    }
-
-    /**
-     * Moves tasks from the upstream batched file ingest task queues into the
-     * file ingest tasks queue consumed by the ingest manager's file ingest
-     * threads. A sequence of two upstream queues is used to interleave tasks
-     * from different ingest jobs based on priority. Applies the file filter for
-     * the ingest job and attempts to move as many tasks as there are ingest
-     * threads.
+     * prioritized. Applies the file filter for the ingest job.
      *
-     * The upstream batched file task queues are:
+     * Refilling starts when the queue drops below a low watermark and stops at
+     * a high watermark (both proportional to the number of file ingest
+     * threads). Only one thread refills at a time and the case database
+     * queries needed to expand directories are done without holding the
+     * scheduler's monitor, so the other file ingest threads keep working from
+     * the buffered tasks while a refill is in progress.
      *
-     * 1. The top level file tasks queue, which contains file tasks for the root
-     * objects of data sources. For example, the top level file tasks for a disk
-     * image data source are typically the tasks for the contents of the root
-     * directories of the file systems. This queue is a priority queue that
-     * attempts to ensure that user content is analyzed before general file
-     * system content. It feeds into the batched file ingest tasks queue.
-     *
-     * 2. The batch file tasks queue, which contains top level file tasks moved
-     * in from the top level file tasks queue, plus tasks for child files in the
-     * descent from the root tasks to the final leaf tasks in the content trees
-     * that are being analyzed for any given data source. This queue is a FIFO
-     * queue that attempts to throttle the total number of file tasks by
-     * deferring queueing of tasks for the children of files until the queue for
-     * the file ingest threads is emptied.
+     * @param checkForDrainedJobs Whether to ask the ingest job executor of any
+     *                            job whose outstanding tasks were exhausted by
+     *                            the refill to check for tier completion.
+     *                            Must be false when called while the executor
+     *                            is itself starting a tier.
      */
-    synchronized private void takeFromBatchTasksQueues() throws InterruptedException {
-
-        while (fileIngestTasksQueue.isEmpty()) {
-            /*
-             * If the batched file task queue is empty, move the highest
-             * priority top level file task into it.
-             */
-            if (batchedFileIngestTasksQueue.isEmpty()) {
-                final FileIngestTask topLevelTask = topLevelFileIngestTasksQueue.pollFirst();
-                if (topLevelTask != null) {
-                    batchedFileIngestTasksQueue.addLast(topLevelTask);
-                }
-            }
-
-            /*
-             * Try to move the next task from the batched file tasks queue into
-             * the queue for the file ingest threads.
-             */
-            final FileIngestTask nextTask = batchedFileIngestTasksQueue.pollFirst();
-            if (nextTask == null) {
+    private void refillFileIngestTasksQueue(boolean checkForDrainedJobs) {
+        final int numberOfThreads = Math.max(1, IngestManager.getInstance().getNumberOfFileIngestThreads());
+        final int lowWatermark = numberOfThreads * FILE_QUEUE_LOW_WATERMARK_PER_THREAD;
+        final int highWatermark = numberOfThreads * FILE_QUEUE_HIGH_WATERMARK_PER_THREAD;
+        do {
+            if (fileIngestTasksQueue.size() >= lowWatermark) {
                 return;
             }
-            if (shouldEnqueueFileTask(nextTask)) {
-                fileIngestTasksQueue.putLast(nextTask);
+            if (!fileQueueRefillInProgress.compareAndSet(false, true)) {
+                /*
+                 * Another thread is refilling. It re-checks the upstream
+                 * queues after it is done, so no refill request is lost.
+                 */
+                return;
             }
+            List<Runnable> drainedJobChecks = new ArrayList<>();
+            try {
+                while (fileIngestTasksQueue.size() < highWatermark) {
+                    FileIngestTask nextTask;
+                    boolean isStreamedTask;
+                    synchronized (this) {
+                        nextTask = streamedFileIngestTasksQueue.poll();
+                        isStreamedTask = (nextTask != null);
+                        if (nextTask == null) {
+                            if (batchedFileIngestTasksQueue.isEmpty()) {
+                                final FileIngestTask topLevelTask = topLevelFileIngestTasksQueue.pollFirst();
+                                if (topLevelTask != null) {
+                                    batchedFileIngestTasksQueue.addLast(topLevelTask);
+                                }
+                            }
+                            nextTask = batchedFileIngestTasksQueue.pollFirst();
+                        }
+                    }
+                    if (nextTask == null) {
+                        break;
+                    }
 
-            /*
-             * If the task that was just queued for the file ingest threads has
-             * children, queue tasks for the children as well.
-             */
+                    final IngestJobExecutor executor = nextTask.getIngestJobExecutor();
+                    final int moduleTier = executor.getCurrentModuleTierIndex();
+                    if (isStreamedTask) {
+                        moveStreamedTaskToFileQueue(nextTask);
+                    } else {
+                        expandBatchedTask(nextTask);
+                    }
+
+                    /*
+                     * If the processing of the task just completed the job's
+                     * outstanding work (e.g., the last task was filtered out),
+                     * no ingest thread will see a task completion for the job,
+                     * so the job executor needs to be told to check for tier
+                     * completion. This is deferred until the refill guard is
+                     * released.
+                     */
+                    if (checkForDrainedJobs && currentTasksAreCompleted(executor.getIngestJobId())) {
+                        drainedJobChecks.add(() -> executor.checkForTierCompletedAfterScheduling(moduleTier));
+                    }
+                }
+            } catch (InterruptedException ex) {
+                IngestTasksScheduler.logger.log(Level.INFO, "Ingest tasks scheduler interrupted while blocked adding a task to the file level ingest task queue", ex);
+                Thread.currentThread().interrupt();
+                return;
+            } finally {
+                fileQueueRefillInProgress.set(false);
+            }
+            for (Runnable check : drainedJobChecks) {
+                check.run();
+            }
+        } while (fileIngestTasksQueue.size() < lowWatermark && hasUpstreamFileTasks());
+    }
+
+    /**
+     * Checks whether there are any file tasks in the upstream file task
+     * scheduling queues.
+     *
+     * @return True or false.
+     */
+    private synchronized boolean hasUpstreamFileTasks() {
+        return !(streamedFileIngestTasksQueue.isEmpty()
+                && batchedFileIngestTasksQueue.isEmpty()
+                && topLevelFileIngestTasksQueue.isEmpty());
+    }
+
+    /**
+     * Applies the file filter to a streamed file task (this may require
+     * loading the file from the case database) and moves it into the queue for
+     * the file ingest threads if it passes. Must NOT be called while holding
+     * the scheduler's monitor.
+     *
+     * @param task The streamed file task.
+     *
+     * @throws InterruptedException If interrupted while adding to the queue.
+     */
+    private void moveStreamedTaskToFileQueue(FileIngestTask task) throws InterruptedException {
+        if (shouldEnqueueFileTask(task)) {
+            fileIngestTasksQueue.putLast(task);
+        } else {
+            adjustOutstandingTasks(task.getIngestJobExecutor().getIngestJobId(), -1);
+        }
+    }
+
+    /**
+     * Applies the file filter to a batched file task, moving it into the queue
+     * for the file ingest threads if it passes, and creates tasks for its
+     * children. Children that have children of their own are added to the
+     * batched file tasks queue to be expanded later; leaf children that pass
+     * the file filter are added directly to the queue for the file ingest
+     * threads. All of the required case database queries are done WITHOUT
+     * holding the scheduler's monitor.
+     *
+     * @param task The batched file task.
+     *
+     * @throws InterruptedException If interrupted while adding to the queue.
+     */
+    private void expandBatchedTask(FileIngestTask task) throws InterruptedException {
+        final IngestJobExecutor executor = task.getIngestJobExecutor();
+        final long ingestJobId = executor.getIngestJobId();
+        final List<FileIngestTask> tasksForFileQueue = new ArrayList<>();
+        final List<FileIngestTask> tasksForBatchQueue = new ArrayList<>();
+
+        if (shouldEnqueueFileTask(task)) {
+            tasksForFileQueue.add(task);
+        }
+
+        if (!executor.isCancelled()) {
             AbstractFile file = null;
             try {
-                file = nextTask.getFile();
+                file = task.getFile();
                 List<Content> children = file.getChildren();
                 for (Content child : children) {
                     if (child instanceof AbstractFile) {
                         AbstractFile childFile = (AbstractFile) child;
-                        FileIngestTask childTask = new FileIngestTask(nextTask.getIngestJobExecutor(), childFile);
+                        FileIngestTask childTask = new FileIngestTask(executor, childFile);
                         if (childFile.hasChildren()) {
-                            batchedFileIngestTasksQueue.add(childTask);
+                            tasksForBatchQueue.add(childTask);
                         } else if (shouldEnqueueFileTask(childTask)) {
-                            fileIngestTasksQueue.putLast(childTask);
+                            tasksForFileQueue.add(childTask);
                         }
                     }
                 }
@@ -610,11 +747,33 @@ final class IngestTasksScheduler {
                 if (file != null) {
                     logger.log(Level.SEVERE, String.format("Error getting the children of %s (object ID = %d)", file.getName(), file.getId()), ex); //NON-NLS
                 } else {
-                    logger.log(Level.SEVERE, "Error loading file with object ID = {0}", nextTask.getFileId()); //NON-NLS
+                    logger.log(Level.SEVERE, "Error loading file with object ID = {0}", task.getFileId()); //NON-NLS
                 }
             }
         }
+
+        /*
+         * Account for the new tasks and the removal of the expanded task from
+         * the upstream queues in one atomic adjustment, then publish the
+         * tasks. If the task itself was added to the file queue, it remains
+         * outstanding, which is accounted for by its inclusion in the list.
+         */
+        adjustOutstandingTasks(ingestJobId, tasksForFileQueue.size() + tasksForBatchQueue.size() - 1);
+        if (!tasksForBatchQueue.isEmpty()) {
+            synchronized (this) {
+                batchedFileIngestTasksQueue.addAll(tasksForBatchQueue);
+            }
+        }
+        for (int i = 0; i < tasksForFileQueue.size(); i++) {
+            try {
+                fileIngestTasksQueue.putLast(tasksForFileQueue.get(i));
+            } catch (InterruptedException ex) {
+                adjustOutstandingTasks(ingestJobId, -(tasksForFileQueue.size() - i));
+                throw ex;
+            }
+        }
     }
+
 
     /**
      * Evaluates the file for a file ingest task to determine whether or not the
@@ -667,6 +826,18 @@ final class IngestTasksScheduler {
          */
         if (file instanceof org.sleuthkit.datamodel.File) {
             final org.sleuthkit.datamodel.File f = (org.sleuthkit.datamodel.File) file;
+
+            /*
+             * Only a file with a low meta-address whose name has the form
+             * "$Name:attribute" can be skipped. Test these in-memory
+             * properties first so that the file system and parent directory
+             * database queries below are only done for the handful of files
+             * that could actually be skipped.
+             */
+            final String candidateName = f.getName();
+            if (f.getMetaAddr() >= 32 || candidateName.isEmpty() || candidateName.charAt(0) != '$' || !candidateName.contains(":")) {
+                return true;
+            }
 
             /*
              * Get the type of the file system, if any, that owns the file.
@@ -777,14 +948,17 @@ final class IngestTasksScheduler {
      * @param tasks       The tasks.
      * @param ingestJobId The ingest job ID.
      */
-    private static void removeTasksForJob(Collection<? extends IngestTask> tasks, long ingestJobId) {
+    private static int removeTasksForJob(Collection<? extends IngestTask> tasks, long ingestJobId) {
+        int removed = 0;
         Iterator<? extends IngestTask> iterator = tasks.iterator();
         while (iterator.hasNext()) {
             IngestTask task = iterator.next();
             if (task.getIngestJobExecutor().getIngestJobId() == ingestJobId) {
                 iterator.remove();
+                removed++;
             }
         }
+        return removed;
     }
 
     /**
@@ -861,7 +1035,7 @@ final class IngestTasksScheduler {
 
             if (file1 == null) {
                 if (file2 == null) {
-                    return (int) (q2.getFileId() - q1.getFileId());
+                    return Long.compare(q2.getFileId(), q1.getFileId());
                 } else {
                     return 1;
                 }
@@ -872,7 +1046,7 @@ final class IngestTasksScheduler {
             AbstractFilePriority.Priority p1 = AbstractFilePriority.getPriority(file1);
             AbstractFilePriority.Priority p2 = AbstractFilePriority.getPriority(file2);
             if (p1 == p2) {
-                return (int) (file2.getId() - file1.getId());
+                return Long.compare(file2.getId(), file1.getId());
             } else {
                 return p2.ordinal() - p1.ordinal();
             }
@@ -975,16 +1149,27 @@ final class IngestTasksScheduler {
 
     /**
      * A blocking ingest task queue for the ingest manager's ingest threads that
-     * keeps tracks of the tasks that are queued and in progress.
+     * keeps track of the number of tasks that are queued and in progress for
+     * each ingest job.
+     *
+     * The counts are kept in concurrent maps instead of lists of tasks, so
+     * that taking a task, completing a task and querying the counts for a job
+     * are all constant time operations that do not require a monitor shared
+     * by all of the ingest threads.
      */
     @ThreadSafe
     private class IngestTaskTrackingQueue implements BlockingIngestTaskQueue {
 
         private final BlockingDeque<IngestTask> taskQueue = new LinkedBlockingDeque<>();
-        @GuardedBy("this")
-        private final List<IngestTask> queuedTasks = new LinkedList<>();
-        @GuardedBy("this")
-        private final List<IngestTask> tasksInProgress = new LinkedList<>();
+        private final ConcurrentHashMap<Long, Integer> queuedTaskCounts = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, Integer> runningTaskCounts = new ConcurrentHashMap<>();
+
+        private void adjustCount(ConcurrentHashMap<Long, Integer> counts, IngestTask task, int delta) {
+            counts.compute(task.getIngestJobExecutor().getIngestJobId(), (id, count) -> {
+                int newCount = (count == null ? 0 : count) + delta;
+                return newCount <= 0 ? null : newCount;
+            });
+        }
 
         /**
          * Adds an ingest task to the front of the queue, blocking if the queue
@@ -997,15 +1182,11 @@ final class IngestTasksScheduler {
          *                              full condition.
          */
         void putFirst(IngestTask task) throws InterruptedException {
-            synchronized (this) {
-                this.queuedTasks.add(task);
-            }
+            adjustCount(queuedTaskCounts, task, 1);
             try {
                 this.taskQueue.putFirst(task);
             } catch (InterruptedException ex) {
-                synchronized (this) {
-                    this.queuedTasks.remove(task);
-                }
+                adjustCount(queuedTaskCounts, task, -1);
                 throw ex;
             }
         }
@@ -1021,15 +1202,11 @@ final class IngestTasksScheduler {
          *                              full condition.
          */
         void putLast(IngestTask task) throws InterruptedException {
-            synchronized (this) {
-                this.queuedTasks.add(task);
-            }
+            adjustCount(queuedTaskCounts, task, 1);
             try {
                 this.taskQueue.putLast(task);
             } catch (InterruptedException ex) {
-                synchronized (this) {
-                    this.queuedTasks.remove(task);
-                }
+                adjustCount(queuedTaskCounts, task, -1);
                 throw ex;
             }
         }
@@ -1047,10 +1224,9 @@ final class IngestTasksScheduler {
         @Override
         public IngestTask getNextTask() throws InterruptedException {
             IngestTask task = taskQueue.takeFirst();
-            synchronized (this) {
-                this.queuedTasks.remove(task);
-                this.tasksInProgress.add(task);
-            }
+            // Count the task as running before it stops being counted as queued.
+            adjustCount(runningTaskCounts, task, 1);
+            adjustCount(queuedTaskCounts, task, -1);
             return task;
         }
 
@@ -1060,21 +1236,26 @@ final class IngestTasksScheduler {
          * @return True or false.
          */
         boolean isEmpty() {
-            synchronized (this) {
-                return this.queuedTasks.isEmpty();
-            }
+            return taskQueue.isEmpty();
+        }
+
+        /**
+         * Gets the number of tasks in the queue.
+         *
+         * @return The number of queued tasks.
+         */
+        int size() {
+            return taskQueue.size();
         }
 
         /**
          * Handles the completion of an ingest task by removing it from the
-         * tasks in progress list.
+         * tasks in progress count.
          *
          * @param task The completed task.
          */
         void taskCompleted(IngestTask task) {
-            synchronized (this) {
-                this.tasksInProgress.remove(task);
-            }
+            adjustCount(runningTaskCounts, task, -1);
         }
 
         /**
@@ -1086,9 +1267,7 @@ final class IngestTasksScheduler {
          * @return True or false.
          */
         boolean hasTasksForJob(long ingestJobId) {
-            synchronized (this) {
-                return IngestTasksScheduler.hasTasksForJob(queuedTasks, ingestJobId) || IngestTasksScheduler.hasTasksForJob(tasksInProgress, ingestJobId);
-            }
+            return runningTaskCounts.containsKey(ingestJobId) || queuedTaskCounts.containsKey(ingestJobId);
         }
 
         /**
@@ -1099,9 +1278,7 @@ final class IngestTasksScheduler {
          * @return The count.
          */
         int countQueuedTasksForJob(long ingestJobId) {
-            synchronized (this) {
-                return IngestTasksScheduler.countTasksForJob(queuedTasks, ingestJobId);
-            }
+            return queuedTaskCounts.getOrDefault(ingestJobId, 0);
         }
 
         /**
@@ -1112,9 +1289,7 @@ final class IngestTasksScheduler {
          * @return The count.
          */
         int countRunningTasksForJob(long ingestJobId) {
-            synchronized (this) {
-                return IngestTasksScheduler.countTasksForJob(tasksInProgress, ingestJobId);
-            }
+            return runningTaskCounts.getOrDefault(ingestJobId, 0);
         }
 
     }

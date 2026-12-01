@@ -234,7 +234,20 @@ public final class FileTypesByMimeType extends Observable implements AutopsyVisi
 
         @Override
         public boolean isRefreshRequired(PropertyChangeEvent evt) {
-            return true;
+            /*
+             * MIME types are only set by file analysis; new artifacts and new
+             * (not yet analyzed) files do not change the MIME type counts.
+             */
+            return IngestManager.IngestModuleEvent.FILE_DONE.toString().equals(evt.getPropertyName());
+        }
+
+        @Override
+        public long getMinimumSecondsBetweenRefresh() {
+            /*
+             * The refresh runs a GROUP BY over the entire files table, which
+             * competes with the ingest threads for the case database.
+             */
+            return 15;
         }
 
     }

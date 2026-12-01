@@ -38,10 +38,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
@@ -150,6 +152,8 @@ public class IngestManager implements IngestProgressSnapshotProvider {
     private final ConcurrentHashMap<Long, IngestThreadActivitySnapshot> ingestThreadActivitySnapshots = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> ingestModuleRunTimes = new ConcurrentHashMap<>();
     private volatile IngestMessageTopComponent ingestMessageBox;
+    private final ConcurrentLinkedQueue<IngestMessage> pendingIngestMessages = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean ingestMessageDisplayScheduled = new AtomicBoolean(false);
     private volatile boolean caseIsOpen;
 
     /**
@@ -904,22 +908,58 @@ public class IngestManager implements IngestProgressSnapshotProvider {
      * @param message The message to be posted.
      */
     void postIngestMessage(IngestMessage message) {
+        if (!RuntimeProperties.runningWithGUI()) {
+            return;
+        }
         synchronized (this.ingestMessageBoxLock) {
-            if (ingestMessageBox != null && RuntimeProperties.runningWithGUI()) {
-                if (message.getMessageType() != IngestMessage.MessageType.ERROR && message.getMessageType() != IngestMessage.MessageType.WARNING) {
-                    ingestMessageBox.displayMessage(message);
-                } else {
-                    long errorPosts = ingestErrorMessagePosts.incrementAndGet();
-                    if (errorPosts <= MAX_ERROR_MESSAGE_POSTS) {
-                        ingestMessageBox.displayMessage(message);
-                    } else if (errorPosts == MAX_ERROR_MESSAGE_POSTS + 1) {
-                        IngestMessage errorMessageLimitReachedMessage = IngestMessage.createErrorMessage(
-                                NbBundle.getMessage(this.getClass(), "IngestManager.IngestMessage.ErrorMessageLimitReached.title"),
-                                NbBundle.getMessage(this.getClass(), "IngestManager.IngestMessage.ErrorMessageLimitReached.subject"),
-                                NbBundle.getMessage(this.getClass(), "IngestManager.IngestMessage.ErrorMessageLimitReached.msg", MAX_ERROR_MESSAGE_POSTS));
-                        ingestMessageBox.displayMessage(errorMessageLimitReachedMessage);
-                    }
-                }
+            if (ingestMessageBox == null) {
+                return;
+            }
+        }
+        IngestMessage messageToDisplay = null;
+        if (message.getMessageType() != IngestMessage.MessageType.ERROR && message.getMessageType() != IngestMessage.MessageType.WARNING) {
+            messageToDisplay = message;
+        } else {
+            long errorPosts = ingestErrorMessagePosts.incrementAndGet();
+            if (errorPosts <= MAX_ERROR_MESSAGE_POSTS) {
+                messageToDisplay = message;
+            } else if (errorPosts == MAX_ERROR_MESSAGE_POSTS + 1) {
+                messageToDisplay = IngestMessage.createErrorMessage(
+                        NbBundle.getMessage(this.getClass(), "IngestManager.IngestMessage.ErrorMessageLimitReached.title"),
+                        NbBundle.getMessage(this.getClass(), "IngestManager.IngestMessage.ErrorMessageLimitReached.subject"),
+                        NbBundle.getMessage(this.getClass(), "IngestManager.IngestMessage.ErrorMessageLimitReached.msg", MAX_ERROR_MESSAGE_POSTS));
+            }
+        }
+        if (messageToDisplay == null) {
+            return;
+        }
+
+        /*
+         * The inbox is a Swing component. Instead of updating it from the
+         * posting (ingest) thread while holding a lock shared by all of the
+         * ingest threads, queue the message and let the EDT display the queued
+         * messages in batches.
+         */
+        pendingIngestMessages.add(messageToDisplay);
+        if (ingestMessageDisplayScheduled.compareAndSet(false, true)) {
+            SwingUtilities.invokeLater(this::displayPendingIngestMessages);
+        }
+    }
+
+    /**
+     * Displays the queued ingest messages in the ingest messages inbox. Runs in
+     * the EDT.
+     */
+    private void displayPendingIngestMessages() {
+        ingestMessageDisplayScheduled.set(false);
+        IngestMessageTopComponent messageBox;
+        synchronized (this.ingestMessageBoxLock) {
+            messageBox = ingestMessageBox;
+        }
+        IngestMessage message;
+        while ((message = pendingIngestMessages.poll()) != null) {
+            if (messageBox != null) {
+                messageBox.displayMessage(message);
             }
         }
     }
@@ -978,15 +1018,8 @@ public class IngestManager implements IngestProgressSnapshotProvider {
             return;
         }
 
-        synchronized (ingestModuleRunTimes) {
-            Long prevTimeL = ingestModuleRunTimes.get(moduleDisplayName);
-            long prevTime = 0;
-            if (prevTimeL != null) {
-                prevTime = prevTimeL;
-            }
-            prevTime += duration;
-            ingestModuleRunTimes.put(moduleDisplayName, prevTime);
-        }
+        // Atomic per-key update; no lock shared by all of the ingest threads.
+        ingestModuleRunTimes.merge(moduleDisplayName, duration, Long::sum);
     }
 
     /**
@@ -996,10 +1029,7 @@ public class IngestManager implements IngestProgressSnapshotProvider {
      */
     @Override
     public Map<String, Long> getModuleRunTimes() {
-        synchronized (ingestModuleRunTimes) {
-            Map<String, Long> times = new HashMap<>(ingestModuleRunTimes);
-            return times;
-        }
+        return new HashMap<>(ingestModuleRunTimes);
     }
 
     /**

@@ -71,6 +71,9 @@ public class StringExtract {
                     SCRIPT.GEORGIAN, SCRIPT.HEBREW, SCRIPT.LAO, SCRIPT.MONGOLIAN, SCRIPT.THAI, SCRIPT.TIBETAN);
     //current total string buffer, reuse for performance
     private final StringBuilder curString = new StringBuilder();
+    // Scratch buffer reused by extractUTF16()/extractUTF8(), which are called for
+    // (nearly) every byte offset of the extracted content.
+    private final StringBuilder scratchString = new StringBuilder();
 
     /**
      * Initializes the StringExtract utility Sets enabled scripts to all
@@ -183,7 +186,9 @@ public class StringExtract {
             return new StringExtractResult();
         }
 
-        final int buffLen = buff.length;
+        // Only scan the valid portion of the buffer; callers reuse large
+        // buffers and bytes past len are stale data from a previous read.
+        final int buffLen = Math.min(len, buff.length);
 
         int processedBytes = 0;
         int curOffset = offset;
@@ -269,7 +274,8 @@ public class StringExtract {
 
         int curOffset = offset;
 
-        final StringBuilder tempString = new StringBuilder();
+        final StringBuilder tempString = scratchString;
+        tempString.setLength(0);
 
         SCRIPT currentScript = SCRIPT.NONE;
 
@@ -355,7 +361,8 @@ public class StringExtract {
         int curChar; //character being extracted
         int chBytes; //num bytes consumed by current char (1 - 4)
 
-        final StringBuilder tempString = new StringBuilder();
+        final StringBuilder tempString = scratchString;
+        tempString.setLength(0);
 
         SCRIPT currentScript = SCRIPT.NONE;
 

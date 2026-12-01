@@ -38,6 +38,7 @@ import org.openide.util.lookup.Lookups;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
+import org.sleuthkit.autopsy.guiutils.CoalescingRunner;
 import org.sleuthkit.autopsy.ingest.IngestManager;
 import static org.sleuthkit.autopsy.ingest.IngestManager.IngestModuleEvent.CONTENT_CHANGED;
 import org.sleuthkit.datamodel.AbstractFile;
@@ -200,6 +201,15 @@ public class DeletedContent implements AutopsyVisitableItem {
                 Case.addEventTypeSubscriber(CASE_EVENTS_OF_INTEREST, pcl);
             }
 
+            private final CoalescingRunner contentChangedUpdater = new CoalescingRunner(() -> {
+                try {
+                    Case.getCurrentCaseThrows();
+                    update();
+                } catch (NoCurrentCaseException notUsed) {
+                    // Case is closed, do nothing.
+                }
+            }, 5_000);
+
             private void removeListeners() {
                 deleteObservers();
                 IngestManager.getInstance().removeIngestJobEventListener(pcl);
@@ -221,7 +231,9 @@ public class DeletedContent implements AutopsyVisitableItem {
                         Case.getCurrentCaseThrows();
                         // new file was added
                         // @@@ COULD CHECK If the new file is deleted before notifying...
-                        update();
+                        // One event is fired per added file; coalesce the
+                        // resulting re-queries.
+                        contentChangedUpdater.request();
                     } catch (NoCurrentCaseException notUsed) {
                         /**
                          * Case is closed, do nothing.

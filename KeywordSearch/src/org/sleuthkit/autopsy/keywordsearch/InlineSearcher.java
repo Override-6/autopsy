@@ -21,11 +21,14 @@ package org.sleuthkit.autopsy.keywordsearch;
 import com.twelvemonkeys.lang.StringUtil;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
@@ -50,17 +53,63 @@ import org.sleuthkit.datamodel.SleuthkitCase;
 import org.sleuthkit.datamodel.TskCoreException;
 import org.sleuthkit.datamodel.TskException;
 
+/**
+ * Searches text (file names and text chunks) for the keywords of the selected
+ * keyword lists during ingest, collecting the first unique hit per keyword per
+ * source, and creates the keyword hit artifacts for the hits.
+ *
+ * Performance notes:
+ *
+ * - Regular expressions are compiled once per JVM (cached by pattern string)
+ * instead of twice per keyword per chunk.
+ *
+ * - Text is tokenized at most once per searched string and the tokens are
+ * shared by all of the whole word keywords, using a single shared (thread
+ * safe) Lucene analyzer, instead of creating an analyzer and re-tokenizing the
+ * text for every whole word keyword.
+ *
+ * - Only the first hit for each (keyword, hit term) pair per source is kept,
+ * since only the first hit is used to create an artifact.
+ *
+ * - Artifacts are created per source as soon as the source has been searched
+ * (see makeArtifactsForSource), rather than for every source of the ingest job
+ * in a single thread when the job finishes.
+ */
 final class InlineSearcher {
 
     private final List<KeywordList> keywordList;
     private static final int MIN_EMAIL_ADDR_LENGTH = 8;
     private static final Logger logger = Logger.getLogger(InlineSearcher.class.getName());
 
+    /*
+     * A thread safe analyzer (Lucene analyzers keep per thread token stream
+     * components) shared by all searchers.
+     */
+    private static final Analyzer ANALYZER = new StandardAnalyzer();
+
+    /*
+     * Caches of compiled patterns (by pattern string; empty if the pattern is
+     * invalid) and of keyword tokens (by search term).
+     */
+    private static final Map<String, Optional<Pattern>> PATTERN_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, List<String>> KEYWORD_TOKENS_CACHE = new ConcurrentHashMap<>();
+    private static final int MAX_CACHE_SIZE = 10_000;
+
+    private static final Pattern PHONE_NUMBER_LEADING_CHAR = Pattern.compile("^[^0-9\\(]");
+    private static final Pattern IP_ADDRESS_LEADING_CHAR = Pattern.compile("^[^0-9]");
+    private static final Pattern NON_NUMERIC_TRAILING_CHAR = Pattern.compile("[^0-9]$");
+    private static final Pattern LEADING_BOUNDARY_CHARS = Pattern.compile("^" + KeywordSearchList.BOUNDARY_CHARACTERS + "*");
+    private static final Pattern TRAILING_BOUNDARY_CHARS = Pattern.compile(KeywordSearchList.BOUNDARY_CHARACTERS + "*$");
+
     private final IngestJobContext context;
 
     static final Map<Long, List<UniqueKeywordHit>> uniqueHitMap = new ConcurrentHashMap<>();
 
-    static final Map<Long, Map<Long, Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>>>> uniqueHitMap2 = new ConcurrentHashMap<>();
+    /*
+     * The first unique hit for each hit keyword, by original keyword, by
+     * source object ID, by ingest job ID.
+     */
+    static final Map<Long, Map<Long, Map<Keyword, Map<Keyword, UniqueKeywordHit>>>> uniqueHitMap2 = new ConcurrentHashMap<>();
 
     // Uses mostly native java and the lucene api to search the a given chuck
     // for Keywords. Create unique KeywordHits for any unique hit.
@@ -73,6 +122,106 @@ final class InlineSearcher {
             for (String name : keywordListNames) {
                 keywordList.add(loader.getList(name));
             }
+        }
+    }
+
+    /**
+     * Gets a compiled, case insensitive pattern from the cache, compiling and
+     * caching it if needed.
+     *
+     * @param regex The pattern string.
+     *
+     * @return The compiled pattern, or empty if the pattern is invalid.
+     */
+    private static Optional<Pattern> getCaseInsensitivePattern(String regex) {
+        Optional<Pattern> pattern = PATTERN_CACHE.get(regex);
+        if (pattern == null) {
+            try {
+                pattern = Optional.of(Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+            } catch (IllegalArgumentException ex) {
+                pattern = Optional.empty();
+            }
+            if (PATTERN_CACHE.size() > MAX_CACHE_SIZE) {
+                PATTERN_CACHE.clear();
+            }
+            PATTERN_CACHE.put(regex, pattern);
+        }
+        return pattern;
+    }
+
+    /**
+     * Gets the tokens of a whole word keyword search term from the cache,
+     * tokenizing and caching them if needed.
+     *
+     * @param searchTerm The search term.
+     *
+     * @return The tokens.
+     *
+     * @throws IOException If there is an error tokenizing the term.
+     */
+    private static List<String> getKeywordTokens(String searchTerm) throws IOException {
+        List<String> tokens = KEYWORD_TOKENS_CACHE.get(searchTerm);
+        if (tokens == null) {
+            List<String> newTokens = new ArrayList<>();
+            try (TokenStream keywordstream = ANALYZER.tokenStream("field", searchTerm)) {
+                CharTermAttribute attr = keywordstream.addAttribute(CharTermAttribute.class);
+                keywordstream.reset();
+                while (keywordstream.incrementToken()) {
+                    newTokens.add(attr.toString());
+                }
+                keywordstream.end();
+            }
+            tokens = Collections.unmodifiableList(newTokens);
+            if (KEYWORD_TOKENS_CACHE.size() > MAX_CACHE_SIZE) {
+                KEYWORD_TOKENS_CACHE.clear();
+            }
+            KEYWORD_TOKENS_CACHE.put(searchTerm, tokens);
+        }
+        return tokens;
+    }
+
+    /**
+     * The tokens of a searched text, with their offsets.
+     */
+    private static final class TokenizedText {
+
+        private final String[] terms;
+        private final int[] startOffsets;
+        private final int[] endOffsets;
+        private final int count;
+
+        private TokenizedText(String[] terms, int[] startOffsets, int[] endOffsets, int count) {
+            this.terms = terms;
+            this.startOffsets = startOffsets;
+            this.endOffsets = endOffsets;
+            this.count = count;
+        }
+
+        static TokenizedText tokenize(String text) throws IOException {
+            int capacity = Math.max(16, text.length() / 6);
+            String[] terms = new String[capacity];
+            int[] starts = new int[capacity];
+            int[] ends = new int[capacity];
+            int count = 0;
+            try (TokenStream stream = ANALYZER.tokenStream("field", text)) {
+                CharTermAttribute attr = stream.addAttribute(CharTermAttribute.class);
+                OffsetAttribute offset = stream.addAttribute(OffsetAttribute.class);
+                stream.reset();
+                while (stream.incrementToken()) {
+                    if (count == terms.length) {
+                        int newCapacity = terms.length * 2;
+                        terms = Arrays.copyOf(terms, newCapacity);
+                        starts = Arrays.copyOf(starts, newCapacity);
+                        ends = Arrays.copyOf(ends, newCapacity);
+                    }
+                    terms[count] = attr.toString();
+                    starts[count] = offset.startOffset();
+                    ends[count] = offset.endOffset();
+                    count++;
+                }
+                stream.end();
+            }
+            return new TokenizedText(terms, starts, ends, count);
         }
     }
 
@@ -98,55 +247,38 @@ final class InlineSearcher {
      */
     boolean searchString(String text, long sourceID, int chunkId) throws TskCoreException {
         boolean hitFound = false;
-        Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>> hitByKeyword = getMap(context.getJobId(), sourceID);
+        Map<Keyword, Map<Keyword, UniqueKeywordHit>> hitByKeyword = getMap(context.getJobId(), sourceID);
+        TokenizedText[] tokenizedText = new TokenizedText[1]; // Tokenized lazily, at most once
         for (KeywordList list : keywordList) {
             List<Keyword> keywords = list.getKeywords();
             for (Keyword originalKeyword : keywords) {
-                Map<Keyword, List<UniqueKeywordHit>> hitMap = hitByKeyword.get(originalKeyword);
-                if (hitMap == null) {
-                    hitMap = new HashMap<>();
-                    hitByKeyword.put(originalKeyword, hitMap);
-                }
-
-                List<UniqueKeywordHit> keywordHits = new ArrayList<>();
+                List<UniqueKeywordHit> keywordHits;
                 if (originalKeyword.searchTermIsLiteral()) {
                     if (StringUtil.containsIgnoreCase(text, originalKeyword.getSearchTerm())) {
-                        keywordHits.addAll(createKeywordHits(text, originalKeyword, sourceID, chunkId, list.getName()));
+                        keywordHits = createKeywordHits(text, tokenizedText, originalKeyword, sourceID, chunkId, list.getName());
+                    } else {
+                        keywordHits = Collections.emptyList();
                     }
                 } else {
-                    String regex = originalKeyword.getSearchTerm();
-
-                    try {
-                        // validate the regex
-                        Pattern pattern = Pattern.compile(regex, Pattern.CASE_INSENSITIVE);
-                        Matcher matcher = pattern.matcher(text);
-
-                        if (matcher.find()) {
-                            keywordHits.addAll(createKeywordHits(text, originalKeyword, sourceID, chunkId, list.getName()));
-                        }
-                    } catch (IllegalArgumentException ex) {
-                        //TODO What should we do here? Log and continue?
+                    Optional<Pattern> pattern = getCaseInsensitivePattern(originalKeyword.getSearchTerm());
+                    if (pattern.isPresent()) {
+                        keywordHits = createKeywordHits(text, pattern.get(), originalKeyword, sourceID, chunkId, list.getName());
+                    } else {
+                        keywordHits = Collections.emptyList(); // Invalid regex
                     }
                 }
 
                 if (!keywordHits.isEmpty()) {
                     hitFound = true;
+                    Map<Keyword, UniqueKeywordHit> hitMap = hitByKeyword.computeIfAbsent(originalKeyword, k -> new ConcurrentHashMap<>());
                     for (UniqueKeywordHit hit : keywordHits) {
                         Keyword keywordCopy = new Keyword(hit.getHit(),
                                 originalKeyword.searchTermIsLiteral(),
                                 originalKeyword.searchTermIsWholeWord(),
                                 list.getName(),
                                 originalKeyword.getOriginalTerm());
-
-                        List<UniqueKeywordHit> mapHitList = hitMap.get(keywordCopy);
-                        if (mapHitList == null) {
-                            mapHitList = new ArrayList<>();
-                            hitMap.put(keywordCopy, mapHitList);
-                        }
-
-                        if (!mapHitList.contains(hit)) {
-                            mapHitList.add(hit);
-                        }
+                        // Only the first hit found is used for the artifact.
+                        hitMap.putIfAbsent(keywordCopy, hit);
                     }
                 }
 
@@ -159,55 +291,61 @@ final class InlineSearcher {
     }
 
     /**
+     * Creates the hits for a literal keyword, a substring or a whole word
+     * search.
+     */
+    private List<UniqueKeywordHit> createKeywordHits(String text, TokenizedText[] tokenizedText, Keyword originalKeyword, long sourceID, int chunkId, String keywordListName) throws TskCoreException {
+        if (originalKeyword.searchTermIsWholeWord()) {
+            try {
+                if (tokenizedText[0] == null) {
+                    tokenizedText[0] = TokenizedText.tokenize(text);
+                }
+                return getExactMatchHits(text, tokenizedText[0], originalKeyword, sourceID, chunkId, keywordListName);
+            } catch (IOException ex) {
+                throw new TskCoreException("Failed to create exactMatch hits", ex);
+            }
+        }
+
+        /**
+         * For substring searches, the following pattern was arrived at through
+         * trial and error in an attempt to reproduce the same hits we were
+         * getting when we were using the TermComponent approach. This
+         * basically looks for zero of more word characters followed optionally
+         * by a dot or apostrophe, followed by the quoted lowercase substring
+         * following by zero or more word characters followed optionally by a
+         * dot or apostrophe. The reason that the dot and apostrophe characters
+         * are being handled here is because the old code used to find hits in
+         * domain names (e.g. hacks.ie) and possessives (e.g. hacker's). This
+         * obviously works for English but is probably not sufficient for other
+         * languages.
+         */
+        String searchPattern = "[\\w[\\.']]*" + java.util.regex.Pattern.quote(originalKeyword.getSearchTerm().toLowerCase()) + "[\\w[\\.']]*";
+        Optional<Pattern> pattern = getCaseInsensitivePattern(searchPattern);
+        if (!pattern.isPresent()) {
+            return Collections.emptyList();
+        }
+        return createKeywordHits(text, pattern.get(), originalKeyword, sourceID, chunkId, keywordListName);
+    }
+
+    /**
      * This method very similar to RegexQuery createKeywordHits, with the
      * knowledge of solr removed.
      *
      * @param text
+     * @param pattern         The compiled pattern for the keyword.
      * @param originalKeyword
      *
      * @return A list of KeywordHit objects.
      *
      * @throws TskCoreException
      */
-    private List<UniqueKeywordHit> createKeywordHits(String text, Keyword originalKeyword, long sourceID, int chunkId, String keywordListName) throws TskCoreException {
-
-        if (originalKeyword.searchTermIsLiteral() && originalKeyword.searchTermIsWholeWord()) {
-            try {
-                return getExactMatchHits(text, originalKeyword, sourceID, chunkId, keywordListName);
-            } catch (IOException ex) {
-                throw new TskCoreException("Failed to create exactMatch hits", ex);
-            }
-        }
+    private List<UniqueKeywordHit> createKeywordHits(String text, Pattern pattern, Keyword originalKeyword, long sourceID, int chunkId, String keywordListName) throws TskCoreException {
 
         final HashMap<String, String> keywordsFoundInThisDocument = new HashMap<>();
 
         List<UniqueKeywordHit> hits = new ArrayList<>();
-        String keywordString = originalKeyword.getSearchTerm();
 
         boolean queryStringContainsWildcardSuffix = originalKeyword.getSearchTerm().endsWith(".*");
-
-        String searchPattern;
-        if (originalKeyword.searchTermIsLiteral()) {
-            /**
-             * For substring searches, the following pattern was arrived at
-             * through trial and error in an attempt to reproduce the same hits
-             * we were getting when we were using the TermComponent approach.
-             * This basically looks for zero of more word characters followed
-             * optionally by a dot or apostrophe, followed by the quoted
-             * lowercase substring following by zero or more word characters
-             * followed optionally by a dot or apostrophe. The reason that the
-             * dot and apostrophe characters are being handled here is because
-             * the old code used to find hits in domain names (e.g. hacks.ie)
-             * and possessives (e.g. hacker's). This obviously works for English
-             * but is probably not sufficient for other languages.
-             */
-            searchPattern = "[\\w[\\.']]*" + java.util.regex.Pattern.quote(keywordString.toLowerCase()) + "[\\w[\\.']]*";
-
-        } else {
-            searchPattern = keywordString;
-        }
-
-        final java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(searchPattern, Pattern.CASE_INSENSITIVE);
 
         try {
             String content = text;
@@ -240,13 +378,13 @@ final class InlineSearcher {
                         || artifactAttributeType == BlackboardAttribute.ATTRIBUTE_TYPE.TSK_IP_ADDRESS)) {
                     if (artifactAttributeType == BlackboardAttribute.ATTRIBUTE_TYPE.TSK_PHONE_NUMBER) {
                         // For phone numbers replace all non numeric characters (except "(") at the start of the hit.
-                        hit = hit.replaceAll("^[^0-9\\(]", "");
+                        hit = PHONE_NUMBER_LEADING_CHAR.matcher(hit).replaceAll("");
                     } else {
                         // Replace all non numeric characters at the start of the hit.
-                        hit = hit.replaceAll("^[^0-9]", "");
+                        hit = IP_ADDRESS_LEADING_CHAR.matcher(hit).replaceAll("");
                     }
                     // Replace all non numeric at the end of the hit.
-                    hit = hit.replaceAll("[^0-9]$", "");
+                    hit = NON_NUMERIC_TRAILING_CHAR.matcher(hit).replaceAll("");
 
                     if (offset > 1) {
                         /*
@@ -271,8 +409,8 @@ final class InlineSearcher {
                  * included boundary characters in their regular expression.
                  */
                 if (originalKeyword.searchTermIsLiteral()) {
-                    hit = hit.replaceAll("^" + KeywordSearchList.BOUNDARY_CHARACTERS + "*", "");
-                    hit = hit.replaceAll(KeywordSearchList.BOUNDARY_CHARACTERS + "*$", "");
+                    hit = LEADING_BOUNDARY_CHARS.matcher(hit).replaceAll("");
+                    hit = TRAILING_BOUNDARY_CHARS.matcher(hit).replaceAll("");
                 }
 
                 /**
@@ -354,145 +492,152 @@ final class InlineSearcher {
      * @param context
      */
     static void cleanup(IngestJobContext context) {
-        Map<Long, Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>>> jobMap = uniqueHitMap2.get(context.getJobId());
-        if (jobMap != null) {
-            jobMap.clear();
-        }
+        uniqueHitMap2.remove(context.getJobId());
     }
 
     /**
-     * Generates the artifacts for the found KeywordHits. This method should be
-     * called once per content object.
+     * Generates the artifacts for all of the remaining KeywordHits for an
+     * ingest job.
      *
      * @param context
      */
     static void makeArtifacts(IngestJobContext context) throws TskException {
-
-        Map<Long, Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>>> jobMap = uniqueHitMap2.get(context.getJobId());
+        Map<Long, Map<Keyword, Map<Keyword, UniqueKeywordHit>>> jobMap = uniqueHitMap2.get(context.getJobId());
         if (jobMap == null) {
             return;
         }
-
-        for (Map.Entry<Long, Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>>> mapBySource : jobMap.entrySet()) {
-            Long sourceId = mapBySource.getKey();
-            Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>> mapByKeyword = mapBySource.getValue();
-
-            for (Map.Entry<Keyword, Map<Keyword, List<UniqueKeywordHit>>> item : mapByKeyword.entrySet()) {
-                Keyword originalKeyword = item.getKey();
-                Map<Keyword, List<UniqueKeywordHit>> map = item.getValue();
-
-                List<BlackboardArtifact> hitArtifacts = new ArrayList<>();
-                if (!map.isEmpty()) {
-                    for (Map.Entry<Keyword, List<UniqueKeywordHit>> entry : map.entrySet()) {
-                        Keyword hitKeyword = entry.getKey();
-                        List<UniqueKeywordHit> hitList = entry.getValue();
-                        // Only create one hit for the document. 
-                        // The first hit in the list should be the first one that
-                        // was found.
-                        if (!hitList.isEmpty()) {
-                            UniqueKeywordHit hit = hitList.get(0);
-                            SleuthkitCase tskCase = Case.getCurrentCase().getSleuthkitCase();
-                            Content content = tskCase.getContentById(hit.getContentID());
-                            BlackboardArtifact artifact;
-                            if (hit.isLiteral() && hit.isWholeWord()) {
-                                artifact = LuceneQuery.createKeywordHitArtifact(content, originalKeyword, hitKeyword, hit, hit.getSnippet(), hitKeyword.getListName(), sourceId);
-                            } else {
-                                artifact = RegexQuery.createKeywordHitArtifact(content, originalKeyword, hitKeyword, hit, hit.getSnippet(), hitKeyword.getListName(), sourceId);
-                            }
-                            // createKeywordHitArtifact has the potential to return null
-                            // when a CCN account is created.
-                            if (artifact != null) {
-                                hitArtifacts.add(artifact);
-
-                            }
-
-                        }
-                    }
-
-                    if (!hitArtifacts.isEmpty()) {
-                        try {
-                            SleuthkitCase tskCase = Case.getCurrentCaseThrows().getSleuthkitCase();
-                            Blackboard blackboard = tskCase.getBlackboard();
-
-                            blackboard.postArtifacts(hitArtifacts, "KeywordSearch", context.getJobId());
-                            hitArtifacts.clear();
-                        } catch (NoCurrentCaseException | Blackboard.BlackboardException ex) {
-                            logger.log(Level.SEVERE, "Failed to post KWH artifact to blackboard.", ex); //NON-NLS
-                        }
-                    }
-
-                    if (context.fileIngestIsCancelled()) {
-                        return;
-                    }
-                }
+        for (Long sourceId : new ArrayList<>(jobMap.keySet())) {
+            makeArtifactsForSource(context, sourceId);
+            if (context.fileIngestIsCancelled()) {
+                return;
             }
         }
     }
 
     /**
-     * Searches the chunk for exact matches and creates the appropriate keyword
-     * hits.
+     * Generates the artifacts for the KeywordHits of a source that has been
+     * completely searched and releases the memory used for the hits. This
+     * should be called once the source will not be searched again in the
+     * ingest job.
      *
-     * @param text
-     * @param originalKeyword
-     * @param sourceID
+     * @param context  The ingest job context.
+     * @param sourceId The object ID of the source.
      *
-     * @return
-     *
-     * @throws IOException
+     * @throws TskException If there is an error creating the artifacts.
      */
-    public List<UniqueKeywordHit> getExactMatchHits(String text, Keyword originalKeyword, long sourceID, int chunkId, String keywordListName) throws IOException {
-        final HashMap<String, String> keywordsFoundInThisDocument = new HashMap<>();
-
-        List<UniqueKeywordHit> hits = new ArrayList<>();
-        Analyzer analyzer = new StandardAnalyzer();
-
-        //Get the tokens of the keyword
-        List<String> keywordTokens = new ArrayList<>();
-        try (TokenStream keywordstream = analyzer.tokenStream("field", originalKeyword.getSearchTerm())) {
-            CharTermAttribute attr = keywordstream.addAttribute(CharTermAttribute.class);
-            keywordstream.reset();
-            while (keywordstream.incrementToken()) {
-                keywordTokens.add(attr.toString());
-            }
+    static void makeArtifactsForSource(IngestJobContext context, long sourceId) throws TskException {
+        Map<Long, Map<Keyword, Map<Keyword, UniqueKeywordHit>>> jobMap = uniqueHitMap2.get(context.getJobId());
+        if (jobMap == null) {
+            return;
+        }
+        Map<Keyword, Map<Keyword, UniqueKeywordHit>> mapByKeyword = jobMap.remove(sourceId);
+        if (mapByKeyword == null || mapByKeyword.isEmpty()) {
+            return;
         }
 
-        try (TokenStream stream = analyzer.tokenStream("field", text)) {
-            CharTermAttribute attr = stream.addAttribute(CharTermAttribute.class);
-            OffsetAttribute offset = stream.addAttribute(OffsetAttribute.class);
-            stream.reset();
-            while (stream.incrementToken()) {
-                if (!attr.toString().equals(keywordTokens.get(0))) {
+        SleuthkitCase tskCase = Case.getCurrentCase().getSleuthkitCase();
+        Content content = null;
+        for (Map.Entry<Keyword, Map<Keyword, UniqueKeywordHit>> item : mapByKeyword.entrySet()) {
+            Keyword originalKeyword = item.getKey();
+            Map<Keyword, UniqueKeywordHit> map = item.getValue();
+
+            List<BlackboardArtifact> hitArtifacts = new ArrayList<>();
+            for (Map.Entry<Keyword, UniqueKeywordHit> entry : map.entrySet()) {
+                Keyword hitKeyword = entry.getKey();
+                UniqueKeywordHit hit = entry.getValue();
+                if (content == null) {
+                    // All of the hits are for the same source; look it up once.
+                    content = tskCase.getContentById(hit.getContentID());
+                }
+                BlackboardArtifact artifact;
+                if (hit.isLiteral() && hit.isWholeWord()) {
+                    artifact = LuceneQuery.createKeywordHitArtifact(content, originalKeyword, hitKeyword, hit, hit.getSnippet(), hitKeyword.getListName(), sourceId);
+                } else {
+                    artifact = RegexQuery.createKeywordHitArtifact(content, originalKeyword, hitKeyword, hit, hit.getSnippet(), hitKeyword.getListName(), sourceId);
+                }
+                // createKeywordHitArtifact has the potential to return null
+                // when a CCN account is created.
+                if (artifact != null) {
+                    hitArtifacts.add(artifact);
+                }
+            }
+
+            if (!hitArtifacts.isEmpty()) {
+                try {
+                    Blackboard blackboard = Case.getCurrentCaseThrows().getSleuthkitCase().getBlackboard();
+                    blackboard.postArtifacts(hitArtifacts, "KeywordSearch", context.getJobId());
+                } catch (NoCurrentCaseException | Blackboard.BlackboardException ex) {
+                    logger.log(Level.SEVERE, "Failed to post KWH artifact to blackboard.", ex); //NON-NLS
+                }
+            }
+
+            if (context.fileIngestIsCancelled()) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Searches tokenized text for exact (whole word) matches of a keyword and
+     * creates the appropriate keyword hits.
+     *
+     * @param text            The searched text.
+     * @param tokens          The tokens of the searched text.
+     * @param originalKeyword The keyword.
+     * @param sourceID        The source object ID.
+     *
+     * @return The hits.
+     *
+     * @throws IOException If there is an error tokenizing the keyword.
+     */
+    private List<UniqueKeywordHit> getExactMatchHits(String text, TokenizedText tokens, Keyword originalKeyword, long sourceID, int chunkId, String keywordListName) throws IOException {
+        final HashMap<String, String> keywordsFoundInThisDocument = new HashMap<>();
+        List<UniqueKeywordHit> hits = new ArrayList<>();
+
+        List<String> keywordTokens = getKeywordTokens(originalKeyword.getSearchTerm());
+        if (keywordTokens.isEmpty()) {
+            return hits;
+        }
+        final String firstKeywordToken = keywordTokens.get(0);
+
+        /*
+         * This reproduces the matching of the original token stream based
+         * implementation exactly: after a partial match fails, scanning resumes
+         * after the token that failed to match, and a match that runs off the
+         * end of the text is a match ending at the last matched token.
+         */
+        for (int i = 0; i < tokens.count; i++) {
+            if (!tokens.terms[i].equals(firstKeywordToken)) {
+                continue;
+            }
+
+            int startOffset = tokens.startOffsets[i];
+            int endOffset = tokens.endOffsets[i];
+            boolean match = true;
+
+            for (int index = 1; index < keywordTokens.size(); index++) {
+                if (i + 1 < tokens.count) {
+                    i++;
+                    if (!tokens.terms[i].equals(keywordTokens.get(index))) {
+                        match = false;
+                        break;
+                    } else {
+                        endOffset = tokens.endOffsets[i];
+                    }
+                }
+            }
+
+            if (match) {
+                String hit = text.subSequence(startOffset, endOffset).toString();
+
+                // We will only create one KeywordHit instance per document for
+                // a given hit.
+                if (keywordsFoundInThisDocument.containsKey(hit)) {
                     continue;
                 }
+                keywordsFoundInThisDocument.put(hit, hit);
 
-                int startOffset = offset.startOffset();
-                int endOffset = offset.endOffset();
-                boolean match = true;
-
-                for (int index = 1; index < keywordTokens.size(); index++) {
-                    if (stream.incrementToken()) {
-                        if (!attr.toString().equals(keywordTokens.get(index))) {
-                            match = false;
-                            break;
-                        } else {
-                            endOffset = offset.endOffset();
-                        }
-                    }
-                }
-
-                if (match) {
-                    String hit = text.subSequence(startOffset, endOffset).toString();
-
-                    // We will only create one KeywordHit instance per document for
-                    // a given hit.
-                    if (keywordsFoundInThisDocument.containsKey(hit)) {
-                        continue;
-                    }
-                    keywordsFoundInThisDocument.put(hit, hit);
-
-                    hits.add(new UniqueKeywordHit(chunkId, sourceID, KeywordSearchUtil.makeSnippet(text, startOffset, endOffset, hit), hit, keywordListName, originalKeyword.searchTermIsWholeWord(), originalKeyword.searchTermIsLiteral(), originalKeyword.getArtifactAttributeType(), originalKeyword.getOriginalTerm()));
-                }
+                hits.add(new UniqueKeywordHit(chunkId, sourceID, KeywordSearchUtil.makeSnippet(text, startOffset, endOffset, hit), hit, keywordListName, originalKeyword.searchTermIsWholeWord(), originalKeyword.searchTermIsLiteral(), originalKeyword.getArtifactAttributeType(), originalKeyword.getOriginalTerm()));
             }
         }
 
@@ -507,20 +652,10 @@ final class InlineSearcher {
      *
      * @return
      */
-    static private Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>> getMap(long jobId, long sourceID) {
-        Map<Long, Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>>> jobMap = uniqueHitMap2.get(jobId);
-        if (jobMap == null) {
-            jobMap = new ConcurrentHashMap<>();
-            uniqueHitMap2.put(jobId, jobMap);
-        }
-
-        Map<Keyword, Map<Keyword, List<UniqueKeywordHit>>> sourceMap = jobMap.get(sourceID);
-        if (sourceMap == null) {
-            sourceMap = new ConcurrentHashMap<>();
-            jobMap.put(sourceID, sourceMap);
-        }
-
-        return sourceMap;
+    static private Map<Keyword, Map<Keyword, UniqueKeywordHit>> getMap(long jobId, long sourceID) {
+        return uniqueHitMap2
+                .computeIfAbsent(jobId, id -> new ConcurrentHashMap<>())
+                .computeIfAbsent(sourceID, id -> new ConcurrentHashMap<>());
     }
 
     // KeywordHit is not unique enough for finding duplicates, this class 

@@ -246,8 +246,26 @@ abstract class IngestPipeline<T extends IngestTask> {
      * between calls to module process() methods, i.e., the individual modules
      * themselves cannot be paused in the middle of processing a task.
      */
+    /*
+     * Whether scheduled ingest pauses are enabled is read from the preferences
+     * at most once per interval instead of once per module per file, since
+     * preference reads go through a lock shared by all of the ingest threads.
+     */
+    private static final long PAUSE_SETTING_REFRESH_INTERVAL_MILLIS = 1000;
+    private static volatile long pauseSettingCheckedAtMillis = 0;
+    private static volatile boolean pauseEnabled = false;
+
+    private static boolean isScheduledPauseEnabled() {
+        long now = System.currentTimeMillis();
+        if (now - pauseSettingCheckedAtMillis > PAUSE_SETTING_REFRESH_INTERVAL_MILLIS) {
+            pauseEnabled = ScheduledIngestPauseSettings.getPauseEnabled();
+            pauseSettingCheckedAtMillis = now;
+        }
+        return pauseEnabled;
+    }
+
     private void pauseIfScheduled() {
-        if (ScheduledIngestPauseSettings.getPauseEnabled() == true) {
+        if (isScheduledPauseEnabled()) {
             /*
              * Calculate the date/time for the scheduled pause start by
              * "normalizing" the day of week to the current week and then

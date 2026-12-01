@@ -38,6 +38,7 @@ import org.openide.util.lookup.Lookups;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
+import org.sleuthkit.autopsy.guiutils.CoalescingRunner;
 import org.sleuthkit.autopsy.ingest.IngestManager;
 import org.sleuthkit.datamodel.AbstractFile;
 import org.sleuthkit.datamodel.Content;
@@ -195,6 +196,15 @@ public class FileSize implements AutopsyVisitableItem {
                 Case.addEventTypeSubscriber(CASE_EVENTS_OF_INTEREST, pcl);
             }
 
+            private final CoalescingRunner contentChangedUpdater = new CoalescingRunner(() -> {
+                try {
+                    Case.getCurrentCaseThrows();
+                    update();
+                } catch (NoCurrentCaseException notUsed) {
+                    // Case is closed, do nothing.
+                }
+            }, 5_000);
+
             private void removeListeners() {
                 deleteObservers();
                 IngestManager.getInstance().removeIngestJobEventListener(pcl);
@@ -216,7 +226,9 @@ public class FileSize implements AutopsyVisitableItem {
                         // new file was added
                         // @@@ could check the size here and only fire off updates if we know the file meets the min size criteria
                         Case.getCurrentCaseThrows();
-                        update();
+                        // One event is fired per added file; coalesce the
+                        // resulting re-queries.
+                        contentChangedUpdater.request();
                     } catch (NoCurrentCaseException notUsed) {
                         /**
                          * Case is closed, do nothing.

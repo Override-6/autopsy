@@ -76,6 +76,7 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
     private static final String CANCELLING_POSTIX = Bundle.ThumbnailViewChildren_progress_cancelling();
     
     private static Image waitingIcon;
+    private static final int WAIT_SPINNER_REFRESH_MILLIS = 100;
     
     static final int IMAGES_PER_PAGE = 200;
 
@@ -327,7 +328,13 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
 
             }
             if (waitSpinnerTimer == null) {
-                waitSpinnerTimer = new Timer(1, actionEvent -> fireIconChange());
+                /*
+                 * The waiting icon is a static image; this timer only needs
+                 * to repaint often enough for the thumbnail to appear promptly
+                 * once loaded. A 1 ms timer per thumbnail flooded the EDT with
+                 * thousands of icon change events per second.
+                 */
+                waitSpinnerTimer = new Timer(WAIT_SPINNER_REFRESH_MILLIS, actionEvent -> fireIconChange());
                 waitSpinnerTimer.start();
             }
             

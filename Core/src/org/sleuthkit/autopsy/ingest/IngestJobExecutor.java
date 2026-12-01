@@ -25,7 +25,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import javax.annotation.concurrent.GuardedBy;
 import javax.swing.JOptionPane;
@@ -80,15 +83,20 @@ final class IngestJobExecutor {
     private volatile int moduleTierIndex = 0;
     private volatile IngestJobState jobState = IngestJobExecutor.IngestJobState.PIPELINES_STARTING_UP;
     private volatile long estimatedFilesToProcess = 0;
-    private volatile long processedFiles = 0;
+    private final AtomicLong processedFiles = new AtomicLong(0);
     private volatile boolean currentDataSourceIngestModuleCancelled = false;
     private volatile boolean jobCancelled = false;
     private volatile IngestJob.CancellationReason cancellationReason = IngestJob.CancellationReason.NOT_CANCELLED;
     private volatile IngestJobInfo casDbingestJobInfo;
     @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
     private ProgressHandle dataSourceIngestProgressBar;
-    @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
-    private final List<String> filesInProgress = new ArrayList<>();
+    /*
+     * The names of the files currently being analyzed, by ingest thread ID.
+     * Updated by the file ingest threads; read by the coalesced progress bar
+     * update that runs in the EDT.
+     */
+    private final ConcurrentHashMap<Long, String> filesInProgress = new ConcurrentHashMap<>();
+    private final AtomicBoolean fileProgressBarUpdatePending = new AtomicBoolean(false);
     @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
     private ProgressHandle fileIngestProgressBar;
     @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
@@ -375,7 +383,7 @@ final class IngestJobExecutor {
      */
     private void estimateFilesToProcess() {
         estimatedFilesToProcess = 0;
-        processedFiles = 0;
+        processedFiles.set(0);
         if (ingestModuleTiers.get(moduleTierIndex).hasFileIngestModules()) {
             /*
              * Do an estimate of the total number of files to be analyzed. This
@@ -498,6 +506,29 @@ final class IngestJobExecutor {
      * module tier are completed, and does an appropriate state transition if
      * they are.
      */
+    /**
+     * Gets the index of the ingest module tier that is currently executing.
+     *
+     * @return The index.
+     */
+    int getCurrentModuleTierIndex() {
+        return moduleTierIndex;
+    }
+
+    /**
+     * Allows the ingest tasks scheduler to request a tier completion check
+     * when its own scheduling work (rather than the completion of an ingest
+     * task) exhausted the outstanding tasks for this job, e.g., when the last
+     * remaining upstream file task was filtered out.
+     *
+     * @param tier The index of the module tier that was current when the
+     *             scheduling work began. If the job has since moved on to
+     *             another tier, the check is ignored.
+     */
+    void checkForTierCompletedAfterScheduling(int tier) {
+        checkForTierCompleted(tier);
+    }
+
     private void checkForTierCompleted(int currentTier) {
         synchronized (tierTransitionLock) {
             if (jobState.equals(IngestJobState.ACCEPTING_STREAMED_CONTENT_AND_ANALYZING)) {
@@ -613,14 +644,14 @@ final class IngestJobExecutor {
                      * pipeline.
                      */
                     final String fileName = file.getName();
-                    processedFiles++;
-                    updateFileProgressBarForFileTaskStarted(fileName);
+                    processedFiles.incrementAndGet();
+                    updateFileProgressBarForFileTaskStarted(task.getThreadId(), fileName);
                     List<IngestModuleError> errors = new ArrayList<>();
                     errors.addAll(pipeline.performTask(task));
                     if (!errors.isEmpty()) {
                         logIngestModuleErrors(errors, file);
                     }
-                    updateFileProgressBarForFileTaskCompleted(fileName);
+                    updateFileProgressBarForFileTaskCompleted(task.getThreadId());
                 }
                 ingestModuleTiers.get(moduleTierIndex).returnFileIngestPipeleine(pipeline);
             }
@@ -1224,56 +1255,62 @@ final class IngestJobExecutor {
      * and sets the total number of work units done so far to the number of
      * processed files, if the ingest job has not been cancelled.
      *
+     * @param threadId The ID of the ingest thread analyzing the file.
      * @param fileName The file name.
      */
-    private void updateFileProgressBarForFileTaskStarted(String fileName) {
+    private void updateFileProgressBarForFileTaskStarted(long threadId, String fileName) {
         if (usingNetBeansGUI && !jobCancelled) {
-            SwingUtilities.invokeLater(() -> {
-                /*
-                 * If processedFiles exceeds estimatedFilesToProcess, i.e., the
-                 * max work units set for the progress bar, the progress bar
-                 * will go into an infinite loop throwing
-                 * IllegalArgumentExceptions in the EDT (NetBeans bug). Also, a
-                 * check-then-act race condition needs to be avoided here. This
-                 * can be done without guarding processedFiles and
-                 * estimatedFilesToProcess with the same lock because
-                 * estimatedFilesToProcess does not change after it is used to
-                 * switch the progress bar to determinate mode.
-                 */
-                long processedFilesCapture = processedFiles;
-                if (processedFilesCapture <= estimatedFilesToProcess) {
-                    fileIngestProgressBar.progress(fileName, (int) processedFilesCapture);
-                } else {
-                    fileIngestProgressBar.progress(fileName, (int) estimatedFilesToProcess);
-                }
-                filesInProgress.add(fileName);
-            });
+            filesInProgress.put(threadId, fileName);
+            requestFileProgressBarUpdate();
         }
     }
 
     /**
      * Updates the current file ingest progress bar upon completion of analysis
-     * of a file, if the job has not been cancelled. Does not update the total
-     * number of work units done so far.
+     * of a file, if the job has not been cancelled.
      *
-     * @param completedFileName The name of the file for which analysis has been
-     *                          completed.
+     * @param threadId The ID of the ingest thread that analyzed the file.
      */
-    private void updateFileProgressBarForFileTaskCompleted(String completedFileName) {
+    private void updateFileProgressBarForFileTaskCompleted(long threadId) {
         if (usingNetBeansGUI && !jobCancelled) {
-            SwingUtilities.invokeLater(() -> {
-                filesInProgress.remove(completedFileName);
-                /*
-                 * Display the name of another file in progress, or the empty
-                 * string if there are none.
-                 */
-                if (filesInProgress.size() > 0) {
-                    fileIngestProgressBar.progress(filesInProgress.get(0));
-                } else {
-                    fileIngestProgressBar.progress(""); // NON-NLS
-                }
-            });
+            filesInProgress.remove(threadId);
+            requestFileProgressBarUpdate();
         }
+    }
+
+    /**
+     * Requests an update of the file ingest progress bar. Updates are
+     * coalesced: at most one update is pending in the EDT at any time, and it
+     * reflects the latest state when it runs. This replaces posting two EDT
+     * events per analyzed file, which flooded the EDT during ingest of many
+     * small files.
+     */
+    private void requestFileProgressBarUpdate() {
+        if (!fileProgressBarUpdatePending.compareAndSet(false, true)) {
+            return;
+        }
+        SwingUtilities.invokeLater(() -> {
+            fileProgressBarUpdatePending.set(false);
+            if (fileIngestProgressBar == null || jobCancelled) {
+                return;
+            }
+            /*
+             * If processedFiles exceeds estimatedFilesToProcess, i.e., the max
+             * work units set for the progress bar, the progress bar will go
+             * into an infinite loop throwing IllegalArgumentExceptions in the
+             * EDT (NetBeans bug). This can be done without guarding
+             * processedFiles and estimatedFilesToProcess with the same lock
+             * because estimatedFilesToProcess does not change after it is used
+             * to switch the progress bar to determinate mode.
+             */
+            long workUnits = Math.min(processedFiles.get(), estimatedFilesToProcess);
+            String currentFileName = "";
+            for (String name : filesInProgress.values()) {
+                currentFileName = name;
+                break;
+            }
+            fileIngestProgressBar.progress(currentFileName, (int) workUnits);
+        });
     }
 
     /**
@@ -1512,7 +1549,7 @@ final class IngestJobExecutor {
         long snapShotTime = new Date().getTime();
         IngestTasksScheduler.IngestTasksSnapshot tasksSnapshot = null;
         if (includeIngestTasksSnapshot) {
-            processedFilesCount = processedFiles;
+            processedFilesCount = processedFiles.get();
             estimatedFilesToProcessCount = estimatedFilesToProcess;
             snapShotTime = new Date().getTime();
             tasksSnapshot = taskScheduler.getTasksSnapshotForJob(getIngestJobId());

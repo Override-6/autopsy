@@ -57,6 +57,22 @@ public abstract class BaseChildFactory<T extends Content> extends ChildFactory.D
      * the child factory.
      */
     private static Map<String, EventBus> nodeNameToEventBusMap = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> eventBusSubscriberCounts = new ConcurrentHashMap<>();
+
+    /*
+     * The results table page size, kept up to date by a single preferences
+     * listener shared by all child factories (instead of one listener per
+     * factory that was never removed).
+     */
+    private static volatile int sharedPageSize = UserPreferences.getResultsTablePageSize();
+
+    static {
+        UserPreferences.addChangeListener((PreferenceChangeEvent evt) -> {
+            if (evt.getKey().equals(UserPreferences.RESULTS_TABLE_PAGE_SIZE)) {
+                sharedPageSize = UserPreferences.getResultsTablePageSize();
+            }
+        });
+    }
 
     @Messages({
         "# {0} - node name", "BaseChildFactory.NoSuchEventBusException.message=No event bus for node: {0}"
@@ -75,13 +91,42 @@ public abstract class BaseChildFactory<T extends Content> extends ChildFactory.D
      * @param nodeName   The name of the node.
      * @param subscriber The subscriber to register.
      */
-    public static void register(String nodeName, Object subscriber) {
+    public static synchronized void register(String nodeName, Object subscriber) {
         EventBus bus = nodeNameToEventBusMap.get(nodeName);
         if (bus == null) {
             bus = new EventBus(nodeName);
             nodeNameToEventBusMap.put(nodeName, bus);
         }
         bus.register(subscriber);
+        eventBusSubscriberCounts.merge(nodeName, 1, Integer::sum);
+    }
+
+    /**
+     * Unregisters the given subscriber for the given node name. The event bus
+     * for the node name is discarded when its last subscriber is unregistered.
+     *
+     * The event buses hold strong references to their subscribers, so without
+     * this, every child factory ever created (one per displayed content node)
+     * stayed reachable, together with its keys, for the rest of the session.
+     *
+     * @param nodeName   The name of the node.
+     * @param subscriber The subscriber to unregister.
+     */
+    static synchronized void unregister(String nodeName, Object subscriber) {
+        EventBus bus = nodeNameToEventBusMap.get(nodeName);
+        if (bus == null) {
+            return;
+        }
+        try {
+            bus.unregister(subscriber);
+        } catch (IllegalArgumentException ex) {
+            return; // Not registered.
+        }
+        Integer remaining = eventBusSubscriberCounts.merge(nodeName, -1, Integer::sum);
+        if (remaining == null || remaining <= 0) {
+            eventBusSubscriberCounts.remove(nodeName);
+            nodeNameToEventBusMap.remove(nodeName);
+        }
     }
 
     /**
@@ -96,6 +141,13 @@ public abstract class BaseChildFactory<T extends Content> extends ChildFactory.D
     public static void post(String nodeName, Object event) throws NoSuchEventBusException {
         EventBus bus = nodeNameToEventBusMap.get(nodeName);
         if (bus == null) {
+            if (event instanceof RefreshKeysEvent) {
+                /*
+                 * Child factories only register for events while their
+                 * children are in use; there is nothing to refresh.
+                 */
+                return;
+            }
             throw new NoSuchEventBusException(nodeName);
         }
         bus.post(event);
@@ -118,7 +170,20 @@ public abstract class BaseChildFactory<T extends Content> extends ChildFactory.D
     
     @Override
     protected void addNotify() {
+        pagingSupport.registerForEvents();
         onAdd();
+    }
+
+    @Override
+    protected void removeNotify() {
+        /*
+         * Stop receiving paging events so that this factory can be garbage
+         * collected (and its finalizer can call onRemove()) once its nodes are
+         * no longer in use. Registration is restored in addNotify() if the
+         * factory is used again.
+         */
+        pagingSupport.unregisterForEvents();
+        super.removeNotify();
     }
 
     @Override
@@ -243,23 +308,34 @@ public abstract class BaseChildFactory<T extends Content> extends ChildFactory.D
          */
         PagingSupport(String nodeName) {
             currentPage = 1;
-            pageSize = UserPreferences.getResultsTablePageSize();
+            pageSize = sharedPageSize;
             pages = new ArrayList<>();
             this.nodeName = nodeName;
         }
 
-        void initialize() {
-            /**
-             * Set up a change listener so we know when the user changes the
-             * page size.
-             */
-            UserPreferences.addChangeListener((PreferenceChangeEvent evt) -> {
-                if (evt.getKey().equals(UserPreferences.RESULTS_TABLE_PAGE_SIZE)) {
-                    pageSize = UserPreferences.getResultsTablePageSize();
-                }
-            });
+        private boolean registeredForEvents = false;
 
-            register(nodeName, this);
+        void initialize() {
+            /*
+             * Registration for paging events is deferred to addNotify(), i.e.,
+             * until the children are actually needed: a child factory is
+             * created eagerly for every content node (e.g., every row of a
+             * results table), and most of them are never used.
+             */
+        }
+
+        synchronized void registerForEvents() {
+            if (!registeredForEvents) {
+                register(nodeName, this);
+                registeredForEvents = true;
+            }
+        }
+
+        synchronized void unregisterForEvents() {
+            if (registeredForEvents) {
+                unregister(nodeName, this);
+                registeredForEvents = false;
+            }
         }
 
         /**
@@ -282,6 +358,8 @@ public abstract class BaseChildFactory<T extends Content> extends ChildFactory.D
          */
         void splitKeysIntoPages(List<T> keys) {
             int oldPageCount = pages.size();
+            // Pick up any change to the page size preference.
+            pageSize = sharedPageSize;
 
             /**
              * If pageSize is set split keys into pages, otherwise create a

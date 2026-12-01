@@ -179,6 +179,9 @@ public final class ContentUtils {
         }
     }
     private static final int TO_FILE_BUFFER_SIZE = 8192;
+    // Buffer for whole-content copies (8 KB reads were a large per-call overhead
+    // through the image reading layers for big files).
+    private static final int TO_FILE_COPY_BUFFER_SIZE = 1024 * 1024;
 
     /**
      * Reads all the data from any content object and writes (extracts) it to a
@@ -207,7 +210,7 @@ public final class ContentUtils {
         long totalRead = 0;
 
         try (FileOutputStream out = new FileOutputStream(outputFile, false)) {
-            byte[] buffer = new byte[TO_FILE_BUFFER_SIZE];
+            byte[] buffer = new byte[TO_FILE_COPY_BUFFER_SIZE];
             int len = in.read(buffer);
             while (len != -1) {
                 // If there is a worker, check for a cancelation
@@ -215,8 +218,11 @@ public final class ContentUtils {
                     break;
                 }
                 out.write(buffer, 0, len);
-                len = in.read(buffer);
+                // Count the bytes just written (previously the count was
+                // updated with the length of the NEXT read, which skipped the
+                // first block and subtracted one at the end of the content).
                 totalRead += len;
+                len = in.read(buffer);
                 // If there is a progress bar and this is the source file,
                 // report any progress
                 if (progress != null && source && totalRead >= TO_FILE_BUFFER_SIZE) {
@@ -265,7 +271,7 @@ public final class ContentUtils {
         long totalRead = 0;
 
         try (FileOutputStream out = new FileOutputStream(outputFile, false)) {
-            byte[] buffer = new byte[TO_FILE_BUFFER_SIZE];
+            byte[] buffer = new byte[TO_FILE_COPY_BUFFER_SIZE];
             int len = in.read(buffer);
             while (len != -1) {
                 out.write(buffer, 0, len);

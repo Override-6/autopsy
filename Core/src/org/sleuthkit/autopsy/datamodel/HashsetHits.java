@@ -44,6 +44,7 @@ import org.openide.util.lookup.Lookups;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
+import org.sleuthkit.autopsy.guiutils.CoalescingRunner;
 import org.sleuthkit.autopsy.ingest.IngestManager;
 import org.sleuthkit.autopsy.ingest.ModuleDataEvent;
 import org.sleuthkit.datamodel.BlackboardArtifact;
@@ -227,6 +228,15 @@ public class HashsetHits implements AutopsyVisitableItem {
          * nice methods for its startup and shutdown, so it seemed like a
          * cleaner place to register the property change listener.
          */
+        private final CoalescingRunner hashsetResultsUpdater = new CoalescingRunner(() -> {
+            try {
+                Case.getCurrentCaseThrows();
+                hashsetResults.update();
+            } catch (NoCurrentCaseException notUsed) {
+                // Case is closed, do nothing.
+            }
+        }, 3_000);
+
         private final PropertyChangeListener pcl = new PropertyChangeListener() {
             @Override
             public void propertyChange(PropertyChangeEvent evt) {
@@ -247,7 +257,9 @@ public class HashsetHits implements AutopsyVisitableItem {
                          */
                         ModuleDataEvent eventData = (ModuleDataEvent) evt.getOldValue();
                         if (null != eventData && eventData.getBlackboardArtifactType().getTypeID() == TSK_HASHSET_HIT.getTypeID()) {
-                            hashsetResults.update();
+                            // update() rescans all of the hash set hits; coalesce
+                            // the rescans requested by bursts of events.
+                            hashsetResultsUpdater.request();
                         }
                     } catch (NoCurrentCaseException notUsed) {
                         /**

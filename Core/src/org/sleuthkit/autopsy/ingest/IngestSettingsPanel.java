@@ -36,24 +36,21 @@ final class IngestSettingsPanel extends IngestModuleGlobalSettingsPanel {
     IngestSettingsPanel() {
         initComponents();
         int availableProcessors = Runtime.getRuntime().availableProcessors();
-        Integer fileIngestThreadCountChoices[];
-        int recommendedFileIngestThreadCount;
-        if (availableProcessors >= 8) {
-            fileIngestThreadCountChoices = new Integer[]{1, 2, 4, 6, 8};
-            recommendedFileIngestThreadCount = 4;
-        } else if (availableProcessors >= 6) {
-            fileIngestThreadCountChoices = new Integer[]{1, 2, 4, 6};
-            recommendedFileIngestThreadCount = 4;
-        } else if (availableProcessors >= 4) {
-            fileIngestThreadCountChoices = new Integer[]{1, 2, 4};
-            recommendedFileIngestThreadCount = 2;
-        } else if (availableProcessors >= 2) {
-            fileIngestThreadCountChoices = new Integer[]{1, 2};
-            recommendedFileIngestThreadCount = 1;
-        } else {
-            fileIngestThreadCountChoices = new Integer[]{1};
-            recommendedFileIngestThreadCount = 1;
+        int recommendedFileIngestThreadCount = UserPreferences.getRecommendedNumberOfFileIngestThreads();
+        /*
+         * Offer 1 up to the number of available processors (at most 16),
+         * always including the recommended and the currently configured
+         * values.
+         */
+        java.util.TreeSet<Integer> choices = new java.util.TreeSet<>();
+        for (int count : new int[]{1, 2, 4, 6, 8, 10, 12, 14, 16}) {
+            if (count <= Math.max(1, Math.min(availableProcessors, 16))) {
+                choices.add(count);
+            }
         }
+        choices.add(recommendedFileIngestThreadCount);
+        choices.add(UserPreferences.numberOfFileIngestThreads());
+        Integer fileIngestThreadCountChoices[] = choices.toArray(new Integer[0]);
         numberOfFileIngestThreadsComboBox.setModel(new DefaultComboBoxModel<>(fileIngestThreadCountChoices));
         restartRequiredLabel.setText(NbBundle.getMessage(IngestSettingsPanel.class, "IngestSettingsPanel.restartRequiredLabel.text", recommendedFileIngestThreadCount));
         // TODO listen to changes in form fields and call controller.changed()

@@ -20,6 +20,7 @@ package org.sleuthkit.autopsy.centralrepository.ingestmodule;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.logging.Level;
 import org.openide.util.NbBundle.Messages;
@@ -27,6 +28,7 @@ import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.centralrepository.datamodel.CorrelationAttributeInstance;
 import org.sleuthkit.autopsy.centralrepository.datamodel.CorrelationAttributeNormalizationException;
+import org.sleuthkit.autopsy.centralrepository.datamodel.CorrelationAttributeNormalizer;
 import org.sleuthkit.autopsy.centralrepository.datamodel.CorrelationCase;
 import org.sleuthkit.autopsy.centralrepository.datamodel.CorrelationDataSource;
 import org.sleuthkit.autopsy.centralrepository.datamodel.CorrelationAttributeUtil;
@@ -52,6 +54,8 @@ final class CentralRepoIngestModule implements FileIngestModule {
 
     private static final Logger logger = Logger.getLogger(CentralRepoIngestModule.class.getName());
     private static final IngestModuleReferenceCounter refCounter = new IngestModuleReferenceCounter();
+    private static final int MAX_KNOWN_BAD_VALUES_TO_CACHE = 1_000_000;
+    private static final java.util.concurrent.ConcurrentHashMap<Long, Optional<Set<String>>> KNOWN_BAD_VALUES_BY_JOB = new java.util.concurrent.ConcurrentHashMap<>();
     private final boolean flagNotableItems;
     private final boolean saveCorrAttrInstances;
     private CorrelationAttributeInstance.Type filesType;
@@ -100,7 +104,9 @@ final class CentralRepoIngestModule implements FileIngestModule {
             return ProcessResult.OK;
         }
 
-        if (flagNotableItems) {
+        if (flagNotableItems && !mayBeKnownBad(md5)) {
+            // Not a notable value in the central repository; skip the query.
+        } else if (flagNotableItems) {
             try {
                 TimingMetric timingMetric = HealthMonitor.getTimingMetric("Central Repository: Notable artifact query");
                 Set<String> otherCases = new HashSet<>();
@@ -130,9 +136,39 @@ final class CentralRepoIngestModule implements FileIngestModule {
         return ProcessResult.OK;
     }
 
+    /**
+     * Checks whether an MD5 hash may be a known bad (notable) value in the
+     * central repository, using the set of known bad file values loaded once
+     * per ingest job. If the set could not be loaded (e.g., too many values),
+     * every value may be known bad and the central repository must be queried.
+     *
+     * @param md5 The MD5 hash.
+     *
+     * @return False if the value is definitely not known bad.
+     */
+    private boolean mayBeKnownBad(String md5) {
+        Optional<Set<String>> knownBadValues = KNOWN_BAD_VALUES_BY_JOB.computeIfAbsent(context.getJobId(), jobId -> {
+            try {
+                return Optional.ofNullable(centralRepo.getKnownBadValues(filesType, MAX_KNOWN_BAD_VALUES_TO_CACHE));
+            } catch (CentralRepoException ex) {
+                logger.log(Level.WARNING, "Error loading the known bad values from the central repository, notable values will be queried per file", ex); // NON-NLS
+                return Optional.empty();
+            }
+        });
+        if (!knownBadValues.isPresent()) {
+            return true;
+        }
+        try {
+            return knownBadValues.get().contains(CorrelationAttributeNormalizer.normalize(filesType, md5));
+        } catch (CorrelationAttributeNormalizationException | CentralRepoException ex) {
+            return true; // Let the regular query handle (and log) it.
+        }
+    }
+
     @Override
     public void shutDown() {
         if (refCounter.decrementAndGet(context.getJobId()) == 0) {
+            KNOWN_BAD_VALUES_BY_JOB.remove(context.getJobId());
             try {
                 centralRepo.commitAttributeInstancesBulk();
             } catch (CentralRepoException ex) {

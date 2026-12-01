@@ -44,6 +44,7 @@ import org.openide.util.lookup.Lookups;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
+import org.sleuthkit.autopsy.guiutils.CoalescingRunner;
 import org.sleuthkit.autopsy.ingest.IngestManager;
 import org.sleuthkit.autopsy.ingest.ModuleDataEvent;
 import org.sleuthkit.datamodel.BlackboardArtifact;
@@ -197,6 +198,15 @@ public class InterestingHits implements AutopsyVisitableItem {
          * nice methods for its startup and shutdown, so it seemed like a
          * cleaner place to register the property change listener.
          */
+        private final CoalescingRunner interestingResultsUpdater = new CoalescingRunner(() -> {
+            try {
+                Case.getCurrentCaseThrows();
+                interestingResults.update();
+            } catch (NoCurrentCaseException notUsed) {
+                // Case is closed, do nothing.
+            }
+        }, 3_000);
+
         private final PropertyChangeListener pcl = (PropertyChangeEvent evt) -> {
             String eventType = evt.getPropertyName();
             if (eventType.equals(IngestManager.IngestModuleEvent.DATA_ADDED.toString())) {
@@ -216,7 +226,9 @@ public class InterestingHits implements AutopsyVisitableItem {
                      */
                     ModuleDataEvent eventData = (ModuleDataEvent) evt.getOldValue();
                     if (null != eventData && (eventData.getBlackboardArtifactType().getTypeID() == artifactType.getTypeID())) {
-                        interestingResults.update();
+                        // update() rescans all of the interesting item hits;
+                        // coalesce the rescans requested by bursts of events.
+                        interestingResultsUpdater.request();
                     }
                 } catch (NoCurrentCaseException notUsed) {
                     /**

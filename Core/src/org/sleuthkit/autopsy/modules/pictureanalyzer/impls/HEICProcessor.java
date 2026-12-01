@@ -97,8 +97,9 @@ public class HEICProcessor implements PictureProcessor {
 
             byte[] heifBytes;
             try (InputStream is = new ReadContentInputStream(file)) {
-                heifBytes = new byte[is.available()];
-                is.read(heifBytes);
+                // A single read() may return fewer bytes than requested;
+                // read the whole stream.
+                heifBytes = is.readAllBytes();
             }
 
             if (heifBytes == null || heifBytes.length == 0) {

@@ -257,12 +257,16 @@ public class FileTypeDetector {
                  * More details in JIRA-4871.
                  */
                 if (!mimeType.equals(MimeTypes.OCTET_STREAM)) {
-                    ReadContentInputStream secondPassStream = new ReadContentInputStream(file);
-                    try (TikaInputStream secondPassTikaStream = TikaInputStream.get(secondPassStream)) {
-                        tikaType = tika.detect(secondPassTikaStream, file.getName());
-                        mimeType = tikaType.replace("tika-", ""); //NON-NLS
-                        mimeType = removeOptionalParameter(mimeType);
-                    }
+                    /*
+                     * Reuse the same TikaInputStream (Tika resets the stream
+                     * after detection), so that the content is not read again
+                     * from the image and container formats (ZIP/OOXML, OLE2)
+                     * that Tika spools to a temporary file are only spooled
+                     * once.
+                     */
+                    tikaType = tika.detect(tikaInputStream, file.getName());
+                    mimeType = tikaType.replace("tika-", ""); //NON-NLS
+                    mimeType = removeOptionalParameter(mimeType);
                 } else {
                     /*
                      * If the file was marked as an octet stream and the extension is .txt, try to detect a text

@@ -55,6 +55,17 @@ public class RefreshThrottler {
          * @return true if event should trigger a refresh, otherwise false.
          */
         boolean isRefreshRequired(PropertyChangeEvent evt);
+
+        /**
+         * Gets the minimum number of seconds between refreshes. Refreshers
+         * whose refresh is expensive (e.g., a query over the entire files
+         * table) can override this to refresh less often during ingest.
+         *
+         * @return The minimum number of seconds between refreshes.
+         */
+        default long getMinimumSecondsBetweenRefresh() {
+            return MIN_SECONDS_BETWEEN_REFRESH;
+        }
     }
 
     static ScheduledThreadPoolExecutor refreshExecutor = new ScheduledThreadPoolExecutor(1, new ThreadFactoryBuilder().setNameFormat("Node Refresh Thread").build());
@@ -107,7 +118,7 @@ public class RefreshThrottler {
 
                 RefreshTask task = new RefreshTask();
                 if (refreshTaskRef.compareAndSet(null, task)) {
-                    refreshExecutor.schedule(task, MIN_SECONDS_BETWEEN_REFRESH, TimeUnit.SECONDS);
+                    refreshExecutor.schedule(task, refresher.getMinimumSecondsBetweenRefresh(), TimeUnit.SECONDS);
                 }
             }
         };

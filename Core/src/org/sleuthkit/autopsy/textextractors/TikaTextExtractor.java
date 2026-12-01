@@ -138,13 +138,21 @@ final class TikaTextExtractor implements TextExtractor {
     private static final java.util.logging.Logger TIKA_LOGGER = java.util.logging.Logger.getLogger("Tika"); //NON-NLS
     private static final Logger AUTOPSY_LOGGER = Logger.getLogger(TikaTextExtractor.class.getName());
 
-    private final ThreadFactory tikaThreadFactory
-            = new ThreadFactoryBuilder().setNameFormat("tika-reader-%d").build();
-    private final ExecutorService executorService = Executors.newSingleThreadExecutor(tikaThreadFactory);
+    /*
+     * A shared pool of daemon threads for creating Tika readers (with a
+     * timeout). Previously every extractor instance (one per file) created its
+     * own single thread executor that was never shut down. A cached pool is
+     * used so that a parse that hangs past its timeout only ties up its own
+     * thread.
+     */
+    private static final ThreadFactory tikaThreadFactory
+            = new ThreadFactoryBuilder().setNameFormat("tika-reader-%d").setDaemon(true).build();
+    private static final ExecutorService executorService = Executors.newCachedThreadPool(tikaThreadFactory);
     private static final String SQLITE_MIMETYPE = "application/x-sqlite3";
 
     private static final AutoDetectParser parser = new AutoDetectParser();
-    private final FileTypeDetector fileTypeDetector;
+    private FileTypeDetector fileTypeDetector; // Created lazily, only needed for files that have not been typed
+    private boolean fileTypeDetectorInitFailed = false;
     private final Content content;
 
     private boolean tesseractOCREnabled;
@@ -171,22 +179,14 @@ final class TikaTextExtractor implements TextExtractor {
 
     private ProcessTerminator processTerminator;
 
-    private static final List<String> TIKA_SUPPORTED_TYPES
+    private static final Set<String> TIKA_SUPPORTED_TYPES
             = new Tika().getParser().getSupportedTypes(new ParseContext())
                     .stream()
                     .map(mt -> mt.getType() + "/" + mt.getSubtype())
-                    .collect(Collectors.toList());
+                    .collect(Collectors.toSet());
 
     TikaTextExtractor(Content content) {
         this.content = content;
-
-        FileTypeDetector detector = null;
-        try {
-            detector = new FileTypeDetector();
-        } catch (FileTypeDetector.FileTypeDetectorInitException ex) {
-            TIKA_LOGGER.log(Level.SEVERE, "Unable to instantiate a file type detector", ex);
-        }
-        this.fileTypeDetector = detector;
     }
 
     /**
@@ -201,10 +201,28 @@ final class TikaTextExtractor implements TextExtractor {
      */
     private String getMimeType(AbstractFile file) {
         String mimeType = MimeTypes.OCTET_STREAM;
-        if (fileTypeDetector != null) {
-            mimeType = fileTypeDetector.getMIMEType(file);
-        } else if (file.getMIMEType() != null) {
-            mimeType = file.getMIMEType();
+        String storedMimeType = file.getMIMEType();
+        if (storedMimeType != null) {
+            /*
+             * Same result as FileTypeDetector.getMIMEType() for a file that
+             * has already been typed (the optional parameter is removed),
+             * without constructing a detector, which loads all of the file
+             * type definitions under a global lock.
+             */
+            int indexOfSemicolon = storedMimeType.indexOf(';');
+            mimeType = (indexOfSemicolon != -1) ? storedMimeType.substring(0, indexOfSemicolon) : storedMimeType;
+        } else {
+            if (fileTypeDetector == null && !fileTypeDetectorInitFailed) {
+                try {
+                    fileTypeDetector = new FileTypeDetector();
+                } catch (FileTypeDetector.FileTypeDetectorInitException ex) {
+                    fileTypeDetectorInitFailed = true;
+                    TIKA_LOGGER.log(Level.SEVERE, "Unable to instantiate a file type detector", ex);
+                }
+            }
+            if (fileTypeDetector != null) {
+                mimeType = fileTypeDetector.getMIMEType(file);
+            }
         }
 
         return mimeType.trim().toLowerCase();

@@ -754,6 +754,16 @@ final class SqliteCentralRepo extends RdbmsCentralRepo {
         }
     }
 
+    @Override
+    public java.util.Set<String> getKnownBadValues(CorrelationAttributeInstance.Type aType, int maxValues) throws CentralRepoException {
+        try {
+            acquireSharedLock();
+            return super.getKnownBadValues(aType, maxValues);
+        } finally {
+            releaseSharedLock();
+        }
+    }
+
     /**
      * Remove a reference set and all values contained in it.
      *

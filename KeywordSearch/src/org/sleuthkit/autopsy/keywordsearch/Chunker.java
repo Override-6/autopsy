@@ -163,7 +163,7 @@ class Chunker implements Iterator<Chunk>, Iterable<Chunk> {
         final int length = sb.length();
         for (int i = 0; i < length; i++) {
             if (TextUtil.isValidSolrUTF8(sb.charAt(i)) == false) {
-                sb.replace(i, i + 1, "^");
+                sb.setCharAt(i, '^');
             }
         }
         return sb;
@@ -192,8 +192,64 @@ class Chunker implements Iterator<Chunk>, Iterable<Chunk> {
      * @return Sanitized string.
      */
     static StringBuilder sanitize(String s) {
+        if (isAscii(s)) {
+            /*
+             * Fast path: NFKC normalization and the UTF-16 round trip are both
+             * identity transformations for ASCII text, which is the bulk of
+             * the extracted text.
+             */
+            return sanitizeToUTF8(new StringBuilder(s));
+        }
         String normStr = Normalizer.normalize(s, Normalizer.Form.NFKC);
         return sanitizeToUTF8(replaceInvalidUTF16(normStr));
+    }
+
+    /**
+     * Checks whether a string contains only ASCII characters.
+     *
+     * @param s The string.
+     *
+     * @return True or false.
+     */
+    private static boolean isAscii(CharSequence s) {
+        final int length = s.length();
+        for (int i = 0; i < length; i++) {
+            if (s.charAt(i) >= 0x80) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Computes the length in bytes of the UTF-8 encoding of a string, exactly
+     * as String.getBytes(UTF_8).length would (unpaired surrogates are
+     * encoded as the one byte replacement '?'), without allocating the
+     * encoded bytes.
+     *
+     * @param s The string.
+     *
+     * @return The length in bytes.
+     */
+    static int utf8Length(CharSequence s) {
+        final int length = s.length();
+        int bytes = 0;
+        for (int i = 0; i < length; i++) {
+            final char ch = s.charAt(i);
+            if (ch < 0x80) {
+                bytes += 1;
+            } else if (ch < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(ch) && i + 1 < length && Character.isLowSurrogate(s.charAt(i + 1))) {
+                bytes += 4;
+                i++;
+            } else if (Character.isSurrogate(ch)) {
+                bytes += 1;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
     }
 
     @Override
@@ -289,14 +345,15 @@ class Chunker implements Iterator<Chunk>, Iterable<Chunk> {
 
                 //cleanup any invalid utf-16 sequences
                 StringBuilder chunkSegment = sanitize(new String(tempChunkBuf, 0, charsRead));
+                String chunkSegmentString = chunkSegment.toString();
 
                 //get the length in utf8 bytes of the read chars
-                int segmentSize = chunkSegment.toString().getBytes(UTF_8).length;
+                int segmentSize = utf8Length(chunkSegmentString);
 
-                // lower case the string and get it's size. NOTE: lower casing can 
+                // lower case the string and get it's size. NOTE: lower casing can
                 // change the size of the string!
-                String lowerCasedSegment = chunkSegment.toString().toLowerCase();
-                int lowerCasedSegmentSize = lowerCasedSegment.getBytes(UTF_8).length;
+                String lowerCasedSegment = chunkSegmentString.toLowerCase();
+                int lowerCasedSegmentSize = (lowerCasedSegment == chunkSegmentString) ? segmentSize : utf8Length(lowerCasedSegment);
 
                 //if it will not put us past maxBytes
                 if ((chunkSizeBytes + segmentSize < maxBytes) && (lowerCasedChunkSizeBytes + lowerCasedSegmentSize < maxBytes)) {
@@ -360,12 +417,12 @@ class Chunker implements Iterator<Chunk>, Iterable<Chunk> {
                 //cleanup any invalid utf-16 sequences
                 StringBuilder sanitizedChunkSegment = sanitize(chunkSegment);
                 //get the length in utf8 bytes of the read chars
-                int segmentSize = chunkSegment.getBytes(UTF_8).length;
-                
-                // lower case the string and get it's size. NOTE: lower casing can 
+                int segmentSize = utf8Length(chunkSegment);
+
+                // lower case the string and get it's size. NOTE: lower casing can
                 // change the size of the string.
                 String lowerCasedSegment = sanitizedChunkSegment.toString().toLowerCase();
-                int lowerCasedSegmentSize = lowerCasedSegment.getBytes(UTF_8).length;
+                int lowerCasedSegmentSize = utf8Length(lowerCasedSegment);
                 
                 //if it will not put us past maxBytes
                 if ((chunkSizeBytes + segmentSize < maxBytes - MAX_CHAR_SIZE_INCREASE_IN_BYTES)

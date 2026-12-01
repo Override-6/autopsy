@@ -18,7 +18,6 @@
  */
 package org.sleuthkit.autopsy.modules.encryptiondetection;
 
-import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import org.openide.util.NbBundle;
@@ -34,6 +33,7 @@ final class EncryptionDetectionTools {
 
     private static final double ONE_OVER_LOG2 = 1.4426950408889634073599246810019; // (1 / log(2))
     private static final int BYTE_OCCURENCES_BUFFER_SIZE = 256;
+    private static final int READ_BUFFER_SIZE = 1024 * 1024;
     static final double MINIMUM_ENTROPY_INPUT_RANGE_MIN = 6.0;
     static final double MINIMUM_ENTROPY_INPUT_RANGE_MAX = 8.0;
     static final int MINIMUM_FILE_SIZE_INPUT_RANGE_MIN = 1;
@@ -85,52 +85,59 @@ final class EncryptionDetectionTools {
          * https://github.com/willjasen/entropy/blob/master/entropy.java
          */
 
-        InputStream in = null;
-        BufferedInputStream bin = null;
-
-        try {
-            in = new ReadContentInputStream(content);
-            bin = new BufferedInputStream(in);
-
+        try (InputStream in = new ReadContentInputStream(content)) {
             /*
-             * Determine the number of times each byte value appears.
+             * Determine the number of times each byte value appears. Content
+             * is read in large blocks (instead of one synchronized read() call
+             * per byte) and counted into four interleaved long histograms,
+             * which breaks the store-to-load dependency on repeated byte
+             * values and cannot overflow for inputs larger than 2 GB.
              */
-            int[] byteOccurences = new int[BYTE_OCCURENCES_BUFFER_SIZE];
-            int readByte;
-            long bytesRead = 0;
-            while ((readByte = bin.read()) != -1) {
-                byteOccurences[readByte]++;
-                
-                // Do a cancellation check every 10,000 bytes
-                bytesRead++;
-                if (bytesRead % 10000 == 0) {
-                    if (context.dataSourceIngestIsCancelled() || context.fileIngestIsCancelled()) {
-                        return 0;
-                    }
+            final byte[] buffer = new byte[READ_BUFFER_SIZE];
+            final long[] h0 = new long[BYTE_OCCURENCES_BUFFER_SIZE];
+            final long[] h1 = new long[BYTE_OCCURENCES_BUFFER_SIZE];
+            final long[] h2 = new long[BYTE_OCCURENCES_BUFFER_SIZE];
+            final long[] h3 = new long[BYTE_OCCURENCES_BUFFER_SIZE];
+            long totalBytesRead = 0;
+            int bytesRead;
+            while ((bytesRead = in.read(buffer, 0, buffer.length)) != -1) {
+                int i = 0;
+                final int unrolledEnd = bytesRead & ~3;
+                for (; i < unrolledEnd; i += 4) {
+                    h0[buffer[i] & 0xFF]++;
+                    h1[buffer[i + 1] & 0xFF]++;
+                    h2[buffer[i + 2] & 0xFF]++;
+                    h3[buffer[i + 3] & 0xFF]++;
                 }
+                for (; i < bytesRead; i++) {
+                    h0[buffer[i] & 0xFF]++;
+                }
+                totalBytesRead += bytesRead;
+
+                // Cancellation check once per block
+                if (context.dataSourceIngestIsCancelled() || context.fileIngestIsCancelled()) {
+                    return 0;
+                }
+            }
+
+            if (totalBytesRead == 0) {
+                return 0;
             }
 
             /*
              * Calculate the entropy based on the byte occurence counts.
              */
-            long dataLength = content.getSize() - 1;
+            final double dataLength = totalBytesRead;
             double entropyAccumulator = 0;
             for (int i = 0; i < BYTE_OCCURENCES_BUFFER_SIZE; i++) {
-                if (byteOccurences[i] > 0) {
-                    double byteProbability = (double) byteOccurences[i] / (double) dataLength;
+                long count = h0[i] + h1[i] + h2[i] + h3[i];
+                if (count > 0) {
+                    double byteProbability = count / dataLength;
                     entropyAccumulator += (byteProbability * Math.log(byteProbability) * ONE_OVER_LOG2);
                 }
             }
 
             return -entropyAccumulator;
-
-        } finally {
-            if (in != null) {
-                in.close();
-            }
-            if (bin != null) {
-                bin.close();
-            }
         }
     }
     

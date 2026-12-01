@@ -416,7 +416,20 @@ public final class UserPreferences {
     }
 
     public static int numberOfFileIngestThreads() {
-        return machineSpecificPreferences.getInt(NUMBER_OF_FILE_INGEST_THREADS, 2);
+        return machineSpecificPreferences.getInt(NUMBER_OF_FILE_INGEST_THREADS, getRecommendedNumberOfFileIngestThreads());
+    }
+
+    /**
+     * Gets the recommended number of file ingest threads for this machine: all
+     * but two of the available processors (leaving room for the data source,
+     * artifact and result ingest threads, Solr and the UI), at least one and
+     * at most twelve.
+     *
+     * @return The recommended number of file ingest threads.
+     */
+    public static int getRecommendedNumberOfFileIngestThreads() {
+        int availableProcessors = Runtime.getRuntime().availableProcessors();
+        return Math.max(1, Math.min(availableProcessors - 2, 12));
     }
 
     public static void setNumberOfFileIngestThreads(int value) {
@@ -786,10 +799,12 @@ public final class UserPreferences {
     /**
      * Get the maximum number of results to display in a result table.
      *
-     * @return Saved value or default (10,000).
+     * @return Saved value or default (1,000). Every row of a page is turned
+     *         into a node with its property sheet built when the page is
+     *         shown, so very large default pages made opening results slow.
      */
     public static int getResultsTablePageSize() {
-        return viewPreferences.getInt(RESULTS_TABLE_PAGE_SIZE, 10_000);
+        return viewPreferences.getInt(RESULTS_TABLE_PAGE_SIZE, 1_000);
     }
 
     /**

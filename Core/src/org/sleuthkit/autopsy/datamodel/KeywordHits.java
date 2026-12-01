@@ -47,6 +47,7 @@ import org.openide.util.lookup.Lookups;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
+import org.sleuthkit.autopsy.guiutils.CoalescingRunner;
 import org.sleuthkit.autopsy.coreutils.TimeZoneUtils;
 import static org.sleuthkit.autopsy.datamodel.Bundle.*;
 import org.sleuthkit.autopsy.ingest.IngestManager;
@@ -454,6 +455,15 @@ public class KeywordHits implements AutopsyVisitableItem {
      */
     private class ListFactory extends DetachableObserverChildFactory<String> {
 
+        private final CoalescingRunner keywordResultsUpdater = new CoalescingRunner(() -> {
+            try {
+                Case.getCurrentCaseThrows();
+                keywordResults.update();
+            } catch (NoCurrentCaseException notUsed) {
+                // Case is closed, do nothing.
+            }
+        }, 3_000);
+
         private final PropertyChangeListener pcl = new PropertyChangeListener() {
             @Override
             public void propertyChange(PropertyChangeEvent evt) {
@@ -475,7 +485,9 @@ public class KeywordHits implements AutopsyVisitableItem {
                          */
                         ModuleDataEvent eventData = (ModuleDataEvent) evt.getOldValue();
                         if (null != eventData && eventData.getBlackboardArtifactType().getTypeID() == BlackboardArtifact.Type.TSK_KEYWORD_HIT.getTypeID()) {
-                            keywordResults.update();
+                            // update() rescans all of the keyword hits; coalesce
+                            // the rescans requested by bursts of events.
+                            keywordResultsUpdater.request();
                         }
                     } catch (NoCurrentCaseException notUsed) {
                         // Case is closed, do nothing.

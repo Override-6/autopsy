@@ -51,6 +51,9 @@ class DirectoryTreeFilterNode extends FilterNode {
 
     private static final Logger logger = Logger.getLogger(DirectoryTreeFilterNode.class.getName());
     private static final Action collapseAllAction = new CollapseAction(NbBundle.getMessage(DirectoryTreeFilterNode.class, "DirectoryTreeFilterNode.action.collapseAll.text"));
+    private static final long VISIBLE_CHILD_COUNT_CACHE_MILLIS = 10_000;
+    private volatile int cachedVisibleChildCount = -1;
+    private volatile long visibleChildCountCachedAtMillis = 0;
 
     /**
      * Constructs node filter (decorator) that sets the actions for a node in
@@ -82,7 +85,18 @@ class DirectoryTreeFilterNode extends FilterNode {
             AbstractFile file = getLookup().lookup(AbstractFile.class);
             if ((file != null) && (false == (orig instanceof BlackboardArtifactNode))) {
                 try {
-                    int numVisibleChildren = getVisibleChildCount(file);
+                    /*
+                     * getDisplayName() is called by the tree cell renderer
+                     * on every repaint; counting the children requires
+                     * loading all of them from the case database, so the
+                     * count is cached briefly.
+                     */
+                    long now = System.currentTimeMillis();
+                    if (cachedVisibleChildCount < 0 || now - visibleChildCountCachedAtMillis > VISIBLE_CHILD_COUNT_CACHE_MILLIS) {
+                        cachedVisibleChildCount = getVisibleChildCount(file);
+                        visibleChildCountCachedAtMillis = now;
+                    }
+                    int numVisibleChildren = cachedVisibleChildCount;
 
                     name = name + " (" + numVisibleChildren + ")";  //NON-NLS
 

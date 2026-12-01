@@ -446,6 +446,7 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
                 return ProcessResult.OK;
             }
             searchFile(extractorOpt, abstractFile, mimeType, false);
+            makeKeywordHitArtifacts(abstractFile);
             return ProcessResult.OK;
         }
 
@@ -454,8 +455,29 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
             return ProcessResult.OK;
         }
         searchFile(extractorOpt, abstractFile, mimeType, true);
+        makeKeywordHitArtifacts(abstractFile);
 
         return ProcessResult.OK;
+    }
+
+    /**
+     * Creates the keyword hit artifacts for a file that has been completely
+     * searched, in the ingest thread that searched it, and releases the memory
+     * used for its hits. Previously, the hits for every file of the ingest job
+     * were kept in memory until the job finished and then turned into
+     * artifacts in a single thread.
+     *
+     * @param file The file.
+     */
+    private void makeKeywordHitArtifacts(AbstractFile file) {
+        if (context.fileIngestIsCancelled()) {
+            return;
+        }
+        try {
+            InlineSearcher.makeArtifactsForSource(context, file.getId());
+        } catch (TskException ex) {
+            logger.log(Level.SEVERE, String.format("Failed to create keyword hit artifacts for %s (object ID = %d)", file.getName(), file.getId()), ex); //NON-NLS
+        }
     }
 
     /**

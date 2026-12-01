@@ -90,8 +90,33 @@ public abstract class AbstractContentNode<T extends Content> extends ContentNode
     static {
         //Initialize this pool only once! This will be used by every instance of AAFN
         //to do their heavy duty SCO column and translation updates.
-        backgroundTasksPool = Executors.newFixedThreadPool(MAX_POOL_SIZE,
-                new ThreadFactoryBuilder().setNameFormat("content-node-background-task-%d").build());
+        /*
+         * The tasks are run most recently submitted first (LIFO): the nodes
+         * being displayed right now are the ones that were created last, so
+         * their SCO and translation values are computed before those of nodes
+         * from previously displayed pages or folders, instead of after them.
+         */
+        java.util.concurrent.LinkedBlockingDeque<Runnable> lifoQueue = new java.util.concurrent.LinkedBlockingDeque<Runnable>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean offer(Runnable task) {
+                return super.offerFirst(task);
+            }
+
+            @Override
+            public boolean add(Runnable task) {
+                return super.offerFirst(task);
+            }
+
+            @Override
+            public void put(Runnable task) throws InterruptedException {
+                super.putFirst(task);
+            }
+        };
+        backgroundTasksPool = new java.util.concurrent.ThreadPoolExecutor(MAX_POOL_SIZE, MAX_POOL_SIZE,
+                0L, java.util.concurrent.TimeUnit.MILLISECONDS, lifoQueue,
+                new ThreadFactoryBuilder().setNameFormat("content-node-background-task-%d").setDaemon(true).build());
     }
 
     /**
