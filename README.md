@@ -22,7 +22,7 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --override "-
 Then, in a new terminal:
 
 ```powershell
-git clone --branch perf/overhaul https://github.com/Override-6/autopsy.git
+git clone --depth 1 --branch perf/overhaul https://github.com/Override-6/autopsy.git
 cd autopsy
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 powershell -ExecutionPolicy Bypass -File .\run.ps1
