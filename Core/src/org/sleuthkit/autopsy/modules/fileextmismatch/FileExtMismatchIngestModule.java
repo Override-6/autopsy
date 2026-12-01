@@ -18,31 +18,27 @@
  */
 package org.sleuthkit.autopsy.modules.fileextmismatch;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.text.MessageFormat;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Set;
 import java.util.logging.Level;
 import org.openide.util.NbBundle;
 import org.openide.util.NbBundle.Messages;
-import org.sleuthkit.autopsy.casemodule.Case;
-import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
-import org.sleuthkit.autopsy.coreutils.MessageNotifyUtil;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
 import org.sleuthkit.autopsy.ingest.IngestModuleReferenceCounter;
 import org.sleuthkit.autopsy.ingest.IngestServices;
 import org.sleuthkit.autopsy.modules.fileextmismatch.FileExtMismatchDetectorModuleSettings.CHECK_TYPE;
 import org.sleuthkit.autopsy.modules.filetypeid.FileTypeDetector;
-import org.sleuthkit.datamodel.AbstractFile;
-import org.sleuthkit.datamodel.Blackboard;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.Score;
 import org.sleuthkit.datamodel.TskData;
 import org.sleuthkit.datamodel.TskData.FileKnown;
-import org.sleuthkit.datamodel.TskException;
 
 /**
  * Flags mismatched filename extensions based on file signature.
@@ -51,7 +47,7 @@ import org.sleuthkit.datamodel.TskException;
     "CannotRunFileTypeDetection=Unable to run file type detection.",
     "FileExtMismatchIngestModule.readError.message=Could not read settings."
 })
-public class FileExtMismatchIngestModule implements FileIngestModule {
+public class FileExtMismatchIngestModule implements AnalyzingFileIngestModule {
     
     private static final Logger logger = Logger.getLogger(FileExtMismatchIngestModule.class.getName());
     private final IngestServices services = IngestServices.getInstance();
@@ -60,7 +56,6 @@ public class FileExtMismatchIngestModule implements FileIngestModule {
     private long jobId;
     private static final HashMap<Long, IngestJobTotals> totalsForIngestJobs = new HashMap<>();
     private static final IngestModuleReferenceCounter refCounter = new IngestModuleReferenceCounter();
-    private static Blackboard blackboard;
     private FileTypeDetector detector;
 
     private static class IngestJobTotals {
@@ -108,13 +103,7 @@ public class FileExtMismatchIngestModule implements FileIngestModule {
 
     @Override
     @Messages({"FileExtMismatchIngestModule.indexError.message=Failed to index file extension mismatch artifact for keyword search."})
-    public ProcessResult process(AbstractFile abstractFile) {
-        try {
-            blackboard = Case.getCurrentCaseThrows().getSleuthkitCase().getBlackboard();
-        } catch (NoCurrentCaseException ex) {
-            logger.log(Level.WARNING, "Exception while getting open case.", ex); //NON-NLS
-            return ProcessResult.ERROR;
-        }
+    public ProcessResult analyze(FileView abstractFile, FileFindings findings) {
         if (this.settings.skipKnownFiles() && (abstractFile.getKnown() == FileKnown.KNOWN)) {
             return ProcessResult.OK;
         }
@@ -136,34 +125,20 @@ public class FileExtMismatchIngestModule implements FileIngestModule {
         try {
             long startTime = System.currentTimeMillis();
 
-            boolean mismatchDetected = compareSigTypeToExt(abstractFile);
+            boolean mismatchDetected = compareSigTypeToExt(abstractFile, findings);
 
             addToTotals(jobId, System.currentTimeMillis() - startTime);
 
             if (mismatchDetected) {
-                String justification = MessageFormat.format("File has MIME type of {0}", detector.getMIMEType(abstractFile));
-                
-                // add artifact               
-                BlackboardArtifact bart = abstractFile.newAnalysisResult(
-                        BlackboardArtifact.Type.TSK_EXT_MISMATCH_DETECTED, Score.SCORE_LIKELY_NOTABLE, 
-                        null, null, justification, Collections.emptyList())
-                        .getAnalysisResult();
+                String justification = MessageFormat.format("File has MIME type of {0}", detector.getMIMEType(abstractFile, findings));
 
-                try {
-                    /*
-                     * post the artifact which will index the artifact for
-                     * keyword search, and fire an event to notify UI of this
-                     * new artifact
-                     */
-                    blackboard.postArtifact(bart, FileExtMismatchDetectorModuleFactory.getModuleName(), jobId);
-                } catch (Blackboard.BlackboardException ex) {
-                    logger.log(Level.SEVERE, "Unable to index blackboard artifact " + bart.getArtifactID(), ex); //NON-NLS
-                    MessageNotifyUtil.Notify.error(FileExtMismatchDetectorModuleFactory.getModuleName(), Bundle.FileExtMismatchIngestModule_indexError_message());
-                }
-
+                findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_EXT_MISMATCH_DETECTED,
+                        Score.SCORE_LIKELY_NOTABLE, FileExtMismatchDetectorModuleFactory.getModuleName(), jobId)
+                        .justification(justification)
+                        .build());
             }
             return ProcessResult.OK;
-        } catch (TskException ex) {
+        } catch (RuntimeException ex) {
             logger.log(Level.WARNING, "Error matching file signature", ex); //NON-NLS
             return ProcessResult.ERROR;
         }
@@ -176,14 +151,14 @@ public class FileExtMismatchIngestModule implements FileIngestModule {
      *
      * @return false if the two match. True if there is a mismatch.
      */
-    private boolean compareSigTypeToExt(AbstractFile abstractFile) {
+    private boolean compareSigTypeToExt(FileView abstractFile, FileFindings findings) {
         String currActualExt = abstractFile.getNameExtension();
 
         // If we are skipping names with no extension
         if (settings.skipFilesWithNoExtension() && currActualExt.isEmpty()) {
             return false;
         }
-        String currActualSigType = detector.getMIMEType(abstractFile);
+        String currActualSigType = detector.getMIMEType(abstractFile, findings);
         if (settings.getCheckType() != CHECK_TYPE.ALL) {
             if (settings.getCheckType() == CHECK_TYPE.NO_TEXT_FILES) {
                 if (!currActualExt.isEmpty() && currActualSigType.equals("text/plain")) { //NON-NLS

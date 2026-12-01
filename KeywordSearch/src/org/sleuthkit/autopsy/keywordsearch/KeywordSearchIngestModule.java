@@ -18,6 +18,10 @@
  */
 package org.sleuthkit.autopsy.keywordsearch;
 
+import org.sleuthkit.autopsy.ingest.DataArtifactDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.CharSource;
@@ -62,7 +66,6 @@ import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.ExecUtil.ProcessTerminator;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.coreutils.MessageNotifyUtil;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
 import org.sleuthkit.autopsy.ingest.IngestMessage.MessageType;
@@ -78,10 +81,8 @@ import org.sleuthkit.autopsy.textextractors.TextFileExtractor;
 import org.sleuthkit.autopsy.textextractors.configs.ImageConfig;
 import org.sleuthkit.autopsy.textextractors.configs.StringsConfig;
 import org.sleuthkit.datamodel.AbstractFile;
-import org.sleuthkit.datamodel.Blackboard;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.BlackboardAttribute;
-import org.sleuthkit.datamodel.TskCoreException;
 import org.sleuthkit.datamodel.TskData;
 import org.sleuthkit.datamodel.TskData.FileKnown;
 import org.sleuthkit.datamodel.TskException;
@@ -102,7 +103,7 @@ import org.sleuthkit.datamodel.TskException;
     "KeywordSearchIngestModule.startUp.noOpenCore.msg=The index could not be opened or does not exist.",
     "CannotRunFileTypeDetection=Unable to run file type detection."
 })
-public final class KeywordSearchIngestModule implements FileIngestModule {
+public final class KeywordSearchIngestModule implements AnalyzingFileIngestModule {
 
     private static final int LIMITED_OCR_SIZE_MIN = 100 * 1024;
 
@@ -408,7 +409,8 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
     }
 
     @Override
-    public ProcessResult process(AbstractFile abstractFile) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile abstractFile = view.getContent();
         if (initialized == false) //error initializing indexing/Solr
         {
             logger.log(Level.SEVERE, "Skipping processing, module not initialized, file: {0}", abstractFile.getName());  //NON-NLS
@@ -424,7 +426,7 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
         // if ocr only is enabled and not an ocr file, return
         Optional<TextExtractor> extractorOpt = getExtractor(abstractFile);
 
-        String mimeType = fileTypeDetector.getMIMEType(abstractFile).trim().toLowerCase();
+        String mimeType = fileTypeDetector.getMIMEType(view, findings).trim().toLowerCase();
 
         if (settings.isOCREnabled()) {
             // if ocr only and the extractor is not present or will not perform ocr on this file, continue
@@ -445,7 +447,7 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
             if (context.fileIngestIsCancelled()) {
                 return ProcessResult.OK;
             }
-            searchFile(extractorOpt, abstractFile, mimeType, false);
+            searchFile(extractorOpt, abstractFile, mimeType, false, findings);
             makeKeywordHitArtifacts(abstractFile);
             return ProcessResult.OK;
         }
@@ -454,7 +456,7 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
         if (context.fileIngestIsCancelled()) {
             return ProcessResult.OK;
         }
-        searchFile(extractorOpt, abstractFile, mimeType, true);
+        searchFile(extractorOpt, abstractFile, mimeType, true, findings);
         makeKeywordHitArtifacts(abstractFile);
 
         return ProcessResult.OK;
@@ -705,12 +707,11 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
        
     }
 
-    private void createMetadataArtifact(AbstractFile aFile, Map<String, String> metadata) {
+    private void createMetadataArtifact(AbstractFile aFile, Map<String, String> metadata, FileFindings findings) {
 
         String moduleName = KeywordSearchIngestModule.class.getName();
 
         Collection<BlackboardAttribute> attributes = new ArrayList<>();
-        Collection<BlackboardArtifact> bbartifacts = new ArrayList<>();
         
         /**
          * This map will map the attribute type to a pair of the priority (lower
@@ -744,23 +745,10 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
         }
         
         if (!attributes.isEmpty()) {
-            try {
-                BlackboardArtifact bbart = aFile.newDataArtifact(new BlackboardArtifact.Type(BlackboardArtifact.ARTIFACT_TYPE.TSK_METADATA), attributes);
-                bbartifacts.add(bbart);
-            } catch (TskCoreException ex) {
-                // Log error and return to continue processing
-                logger.log(Level.WARNING, String.format("Error creating or adding metadata artifact for file %s.", aFile.getParentPath() + aFile.getName()), ex); //NON-NLS
-                return;
-            }
-            if (!bbartifacts.isEmpty()) {
-                try {
-                    Case.getCurrentCaseThrows().getSleuthkitCase().getBlackboard().postArtifacts(bbartifacts, moduleName, jobId);
-                } catch (NoCurrentCaseException | Blackboard.BlackboardException ex) {
-                    // Log error and return to continue processing
-                    logger.log(Level.WARNING, String.format("Unable to post blackboard artifacts for file $s.", aFile.getParentPath() + aFile.getName()), ex); //NON-NLS
-                    return;
-                }
-            }
+            findings.addDataArtifact(DataArtifactDraft.builder(
+                    new BlackboardArtifact.Type(BlackboardArtifact.ARTIFACT_TYPE.TSK_METADATA), moduleName, jobId)
+                    .attributes(attributes)
+                    .build());
         }
     }
 
@@ -849,7 +837,7 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
      * @param indexContent False if only metadata should be text_ingested. True
      *                     if content and metadata should be index.
      */
-    private void searchFile(Optional<TextExtractor> extractor, AbstractFile aFile, String mimeType, boolean indexContent) {
+    private void searchFile(Optional<TextExtractor> extractor, AbstractFile aFile, String mimeType, boolean indexContent, FileFindings findings) {
         //logger.log(Level.INFO, "Processing AbstractFile: " + abstractFile.getName());
 
         TskData.TSK_DB_FILES_TYPE_ENUM aType = aFile.getType();
@@ -953,7 +941,7 @@ public final class KeywordSearchIngestModule implements FileIngestModule {
         // It is unclear why calling this from extractTextAndIndex() generates
         // errors.
         if (!extractedMetadata.isEmpty()) {
-            createMetadataArtifact(aFile, extractedMetadata);
+            createMetadataArtifact(aFile, extractedMetadata, findings);
         }
     }
 

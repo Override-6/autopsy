@@ -18,6 +18,8 @@
  */
 package org.sleuthkit.autopsy.centralrepository.ingestmodule;
 
+import java.util.LinkedHashSet;
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -88,6 +90,42 @@ class CentralRepoIngestModuleUtils {
         return previousOccurrences;
     }
 
+    private static Collection<BlackboardAttribute> prevNotableAttributes(String prevCases, CorrelationAttributeInstance.Type corrAttrType, String corrAttrValue) {
+        return Arrays.asList(
+                new BlackboardAttribute(TSK_SET_NAME, MODULE_NAME, Bundle.CentralRepoIngestModule_notableSetName()),
+                new BlackboardAttribute(TSK_CORRELATION_TYPE, MODULE_NAME, corrAttrType.getDisplayName()),
+                new BlackboardAttribute(TSK_CORRELATION_VALUE, MODULE_NAME, corrAttrValue),
+                new BlackboardAttribute(TSK_OTHER_CASES, MODULE_NAME, prevCases));
+    }
+
+    /**
+     * Describes a previously notable analysis result, for an analyzing ingest
+     * module to report. The result is not created if it exists; otherwise an
+     * ingest inbox message follows it.
+     *
+     * @param content       The content.
+     * @param previousCases The names of the cases in which the artifact was
+     *                      deemed notable.
+     * @param corrAttrType  The type of the matched correlation attribute.
+     * @param corrAttrValue The value of the matched correlation attribute.
+     * @param ingestJobId   The ingest job ID.
+     *
+     * @return The result to report.
+     */
+    static AnalysisResultDraft draftPrevNotableAnalysisResult(Content content, Set<String> previousCases,
+            CorrelationAttributeInstance.Type corrAttrType, String corrAttrValue, long ingestJobId) {
+        Set<String> cases = new LinkedHashSet<>(previousCases);
+        String prevCases = cases.stream().collect(Collectors.joining(","));
+        Collection<BlackboardAttribute> attributes = prevNotableAttributes(prevCases, corrAttrType, corrAttrValue);
+        return AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_PREVIOUSLY_NOTABLE, Score.SCORE_NOTABLE, MODULE_NAME, ingestJobId)
+                .configuration("")
+                .justification(Bundle.CentralRepoIngestModule_notableJustification(prevCases))
+                .attributes(attributes)
+                .unlessExists(attributes)
+                .onSaved(artifact -> postNotableMessage(content, cases, corrAttrValue, (AnalysisResult) artifact))
+                .build();
+    }
+
     /**
      * Makes a previously notable analysis result for a content.
      *
@@ -107,11 +145,7 @@ class CentralRepoIngestModuleUtils {
     static void makePrevNotableAnalysisResult(Content content, Set<String> previousCases, CorrelationAttributeInstance.Type corrAttrType, String corrAttrValue, long dataSourceObjId, long ingestJobId) {
         String prevCases = previousCases.stream().collect(Collectors.joining(","));
         String justification = Bundle.CentralRepoIngestModule_notableJustification(prevCases);
-        Collection<BlackboardAttribute> attributes = Arrays.asList(
-                new BlackboardAttribute(TSK_SET_NAME, MODULE_NAME, Bundle.CentralRepoIngestModule_notableSetName()),
-                new BlackboardAttribute(TSK_CORRELATION_TYPE, MODULE_NAME, corrAttrType.getDisplayName()),
-                new BlackboardAttribute(TSK_CORRELATION_VALUE, MODULE_NAME, corrAttrValue),
-                new BlackboardAttribute(TSK_OTHER_CASES, MODULE_NAME, prevCases));
+        Collection<BlackboardAttribute> attributes = prevNotableAttributes(prevCases, corrAttrType, corrAttrValue);
         Optional<AnalysisResult> result = makeAndPostAnalysisResult(content, BlackboardArtifact.Type.TSK_PREVIOUSLY_NOTABLE, attributes, "", Score.SCORE_NOTABLE, justification, dataSourceObjId, ingestJobId);
         if (result.isPresent()) {
             postNotableMessage(content, previousCases, corrAttrValue, result.get());

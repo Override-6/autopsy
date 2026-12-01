@@ -18,6 +18,8 @@
  */
 package org.sleuthkit.autopsy.thunderbirdparser;
 
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.BufferedInputStream;
 import java.io.CharConversionException;
 import java.io.File;
@@ -61,7 +63,8 @@ class MboxParser extends MimeJ4MessageParser implements Iterator<EmailMessage> {
         setLocalPath(localPath);
     }
 
-    static boolean isValidMimeTypeMbox(byte[] buffer, AbstractFile abstractFile) {
+    static boolean isValidMimeTypeMbox(byte[] buffer, FileView view, FileFindings findings) {
+        AbstractFile abstractFile = view.getContent();
         String mboxHeaderLine = new String(buffer);
         if (mboxHeaderLine.startsWith("From ")) {
             String mimeType = abstractFile.getMIMEType();
@@ -75,7 +78,7 @@ class MboxParser extends MimeJ4MessageParser implements Iterator<EmailMessage> {
                     logger.log(Level.WARNING, String.format("Unable to create file type detector for determining MIME type for file %s with id of %d", abstractFile.getName(), abstractFile.getId()));
                     return false;
                 }
-                mimeType = fileTypeDetector.getMIMEType(abstractFile);
+                mimeType = fileTypeDetector.getMIMEType(view, findings);
             } 
             if (mimeType.equalsIgnoreCase("application/mbox")) {
                 return true;

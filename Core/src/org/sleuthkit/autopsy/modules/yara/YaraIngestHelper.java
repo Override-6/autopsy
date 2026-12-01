@@ -18,6 +18,7 @@
  */
 package org.sleuthkit.autopsy.modules.yara;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -93,19 +94,19 @@ final class YaraIngestHelper {
      *
      * @throws TskCoreException
      */
-    static List<BlackboardArtifact> scanFileForMatches(AbstractFile file, File baseRuleSetDirectory, byte[] fileData, int fileDataSize, int timeout) throws TskCoreException, YaraWrapperException {
-        List<BlackboardArtifact> artifacts = new ArrayList<>();
+    static List<AnalysisResultDraft> scanFileForMatches(AbstractFile file, File baseRuleSetDirectory, byte[] fileData, int fileDataSize, int timeout, long ingestJobId) throws TskCoreException, YaraWrapperException {
+        List<AnalysisResultDraft> hits = new ArrayList<>();
 
         File[] ruleSetDirectories = baseRuleSetDirectory.listFiles();
         for (File ruleSetDirectory : ruleSetDirectories) {
 
             List<String> ruleMatches = YaraIngestHelper.scanFileForMatches(fileData, fileDataSize, ruleSetDirectory, timeout);
             if (!ruleMatches.isEmpty()) {
-                artifacts.addAll(YaraIngestHelper.createArtifact(file, ruleSetDirectory.getName(), ruleMatches));
+                hits.addAll(YaraIngestHelper.draftHits(ruleSetDirectory.getName(), ruleMatches, ingestJobId));
             }
         }
 
-        return artifacts;
+        return hits;
     }
 
     /**
@@ -123,18 +124,18 @@ final class YaraIngestHelper {
      * @throws TskCoreException
      * @throws YaraWrapperException
      */
-    static List<BlackboardArtifact> scanFileForMatches(AbstractFile file, File baseRuleSetDirectory, File localFile, int timeout) throws TskCoreException, YaraWrapperException {
-        List<BlackboardArtifact> artifacts = new ArrayList<>();
+    static List<AnalysisResultDraft> scanFileForMatches(AbstractFile file, File baseRuleSetDirectory, File localFile, int timeout, long ingestJobId) throws TskCoreException, YaraWrapperException {
+        List<AnalysisResultDraft> hits = new ArrayList<>();
 
         File[] ruleSetDirectories = baseRuleSetDirectory.listFiles();
         for (File ruleSetDirectory : ruleSetDirectories) {
             List<String> ruleMatches = YaraIngestHelper.scanFileForMatch(localFile, ruleSetDirectory, timeout);
             if (!ruleMatches.isEmpty()) {
-                artifacts.addAll(YaraIngestHelper.createArtifact(file, ruleSetDirectory.getName(), ruleMatches));
+                hits.addAll(YaraIngestHelper.draftHits(ruleSetDirectory.getName(), ruleMatches, ingestJobId));
             }
         }
 
-        return artifacts;
+        return hits;
     }
 
     /**
@@ -187,18 +188,16 @@ final class YaraIngestHelper {
     }
 
     /**
-     * Create a list of Blackboard Artifacts, one for each matching rule.
+     * Describes the results to create, one for each matching rule.
      *
-     * @param abstractFile  File to add artifact to.
      * @param ruleSetName   Name rule set with matching rule.
      * @param matchingRules Matching rule.
+     * @param ingestJobId   The ingest job.
      *
-     * @return List of artifacts or empty list if none were found.
-     *
-     * @throws TskCoreException
+     * @return List of results or empty list if there are no matches.
      */
-    private static List<BlackboardArtifact> createArtifact(AbstractFile abstractFile, String ruleSetName, List<String> matchingRules) throws TskCoreException {
-        List<BlackboardArtifact> artifacts = new ArrayList<>();
+    private static List<AnalysisResultDraft> draftHits(String ruleSetName, List<String> matchingRules, long ingestJobId) {
+        List<AnalysisResultDraft> hits = new ArrayList<>();
         for (String rule : matchingRules) {
 
             List<BlackboardAttribute> attributes = new ArrayList<>();
@@ -206,12 +205,14 @@ final class YaraIngestHelper {
             attributes.add(new BlackboardAttribute(TSK_SET_NAME, MODULE_NAME, ruleSetName));
             attributes.add(new BlackboardAttribute(TSK_RULE, MODULE_NAME, rule));
 
-            BlackboardArtifact artifact = abstractFile.newAnalysisResult(BlackboardArtifact.Type.TSK_YARA_HIT, Score.SCORE_NOTABLE, null, ruleSetName, rule, attributes)
-                    .getAnalysisResult();
-
-            artifacts.add(artifact);
+            hits.add(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_YARA_HIT, Score.SCORE_NOTABLE,
+                    YaraIngestModuleFactory.getModuleName(), ingestJobId)
+                    .configuration(ruleSetName)
+                    .justification(rule)
+                    .attributes(attributes)
+                    .build());
         }
-        return artifacts;
+        return hits;
     }
 
     @NbBundle.Messages({

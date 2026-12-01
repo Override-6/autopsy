@@ -18,12 +18,14 @@
  */
 package org.sleuthkit.autopsy.modules.pictureanalyzer;
 
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.util.Collection;
 
 import org.openide.util.Lookup;
 import org.openide.util.NbBundle;
 
-import org.sleuthkit.autopsy.ingest.FileIngestModuleAdapter;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.modules.pictureanalyzer.spi.PictureProcessor;
 import org.sleuthkit.autopsy.modules.filetypeid.FileTypeDetector;
@@ -37,14 +39,15 @@ import org.sleuthkit.datamodel.TskData;
  * module acts as a container for multiple PictureProcessors, which are the
  * classes that do the work mentioned in the examples above.
  */
-public class PictureAnalyzerIngestModule extends FileIngestModuleAdapter {
+public class PictureAnalyzerIngestModule implements AnalyzingFileIngestModule {
 
     private FileTypeDetector fileTypeDetector;
     private Collection<? extends PictureProcessor> registry;
     private IngestJobContext context;
 
     @Override
-    public ProcessResult process(AbstractFile file) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
         // Skip non files, known files, and unallocated/slack files.
         if (!file.isFile() || file.getKnown().equals(TskData.FileKnown.KNOWN) || 
                (file.getType().equals(TskData.TSK_DB_FILES_TYPE_ENUM.UNALLOC_BLOCKS)
@@ -53,7 +56,7 @@ public class PictureAnalyzerIngestModule extends FileIngestModuleAdapter {
         }
         
         for (PictureProcessor processor : registry) {                    
-            final String fileMimeType = fileTypeDetector.getMIMEType(file);
+            final String fileMimeType = fileTypeDetector.getMIMEType(view, findings);
             
             for (String supportedMimeType : processor.mimeTypes()) {
                 
@@ -62,7 +65,7 @@ public class PictureAnalyzerIngestModule extends FileIngestModuleAdapter {
                 }
 
                 if (supportedMimeType.equalsIgnoreCase(fileMimeType)) {
-                    processor.process(context, file);
+                    processor.analyze(context, view, findings);
                 }
             }
         }

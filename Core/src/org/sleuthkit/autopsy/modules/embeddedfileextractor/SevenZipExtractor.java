@@ -18,6 +18,9 @@
  */
 package org.sleuthkit.autopsy.modules.embeddedfileextractor;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -59,7 +62,6 @@ import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.casemodule.services.FileManager;
 import org.sleuthkit.autopsy.coreutils.FileUtil;
 import org.sleuthkit.autopsy.coreutils.Logger;
-import org.sleuthkit.autopsy.coreutils.MessageNotifyUtil;
 import org.sleuthkit.autopsy.modules.encryptiondetection.EncryptionDetectionModuleFactory;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
@@ -69,7 +71,6 @@ import org.sleuthkit.autopsy.ingest.ModuleContentEvent;
 import org.sleuthkit.autopsy.modules.embeddedfileextractor.FileTaskExecutor.FileTaskFailedException;
 import org.sleuthkit.autopsy.modules.filetypeid.FileTypeDetector;
 import org.sleuthkit.datamodel.AbstractFile;
-import org.sleuthkit.datamodel.Blackboard;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.BlackboardAttribute;
 import static org.sleuthkit.datamodel.BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT;
@@ -113,7 +114,6 @@ class SevenZipExtractor {
     private String moduleDirRelative;
     private String moduleDirAbsolute;
 
-    private Blackboard blackboard;
 
     private ProgressHandle progress;
     private int numItems;
@@ -178,6 +178,14 @@ class SevenZipExtractor {
     }
 
     /**
+     * @return The ID of the ingest job, or null if extracting outside of one,
+     *         as when the user gives a password.
+     */
+    private Long getJobId() {
+        return context == null ? null : context.getJobId();
+    }
+
+    /**
      * Checks whether extraction is supported for a file, based on MIME type.
      *
      * @param file The file.
@@ -185,8 +193,9 @@ class SevenZipExtractor {
      * @return This method returns true if the file format is currently
      *         supported. Else it returns false.
      */
-    boolean isSevenZipExtractionSupported(AbstractFile file) {
-        String fileMimeType = fileTypeDetector.getMIMEType(file);
+    boolean isSevenZipExtractionSupported(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
+        String fileMimeType = fileTypeDetector.getMIMEType(view, findings);
         for (SupportedArchiveExtractionFormats mimeType : SupportedArchiveExtractionFormats.values()) {
             if (checkForIngestCancellation(file)) {
                 break;
@@ -248,7 +257,7 @@ class SevenZipExtractor {
      *
      * @return true if potential zip bomb, false otherwise
      */
-    private boolean isZipBombArchiveItemCheck(AbstractFile archiveFile, IInArchive inArchive, int inArchiveItemIndex, ConcurrentHashMap<Long, Archive> depthMap, String escapedFilePath) {
+    private boolean isZipBombArchiveItemCheck(AbstractFile archiveFile, IInArchive inArchive, int inArchiveItemIndex, ConcurrentHashMap<Long, Archive> depthMap, String escapedFilePath, FileFindings findings) {
         //If a file is corrupted as a result of reconstructing it from unallocated space, then
         //7zip does a poor job estimating the original uncompressed file size. 
         //As a result, many corrupted files have wonky compression ratios and could flood the UI
@@ -288,7 +297,7 @@ class SevenZipExtractor {
                         "EmbeddedFileExtractorIngestModule.ArchiveExtractor.isZipBombCheck.warnDetails",
                         cRatio, FileUtil.escapeFileName(getArchiveFilePath(rootArchive.getArchiveFile())));
 
-                flagRootArchiveAsZipBomb(rootArchive, archiveFile, details, escapedFilePath);
+                flagRootArchiveAsZipBomb(rootArchive, archiveFile, details, escapedFilePath, findings);
                 return true;
             } else {
                 return false;
@@ -311,52 +320,32 @@ class SevenZipExtractor {
      *                        the potential zip bomb was detected
      * @param escapedFilePath - the escaped file path for the archiveFile
      */
-    private void flagRootArchiveAsZipBomb(Archive rootArchive, AbstractFile archiveFile, String details, String escapedFilePath) {
+    private void flagRootArchiveAsZipBomb(Archive rootArchive, AbstractFile archiveFile, String details, String escapedFilePath, FileFindings findings) {
         rootArchive.flagAsZipBomb();
         logger.log(Level.INFO, details);
         
         String setName = "Possible Zip Bomb";
-        try {
-            Collection<BlackboardAttribute> attributes = Arrays.asList(
-                    new BlackboardAttribute(
-                            TSK_SET_NAME, MODULE_NAME,
-                            setName),
-                    new BlackboardAttribute(
-                            TSK_DESCRIPTION, MODULE_NAME,
-                            Bundle.SevenZipExtractor_zipBombArtifactCreation_text(archiveFile.getName())),
-                    new BlackboardAttribute(
-                            TSK_COMMENT, MODULE_NAME,
-                            details));
+        Collection<BlackboardAttribute> attributes = Arrays.asList(
+                new BlackboardAttribute(
+                        TSK_SET_NAME, MODULE_NAME,
+                        setName),
+                new BlackboardAttribute(
+                        TSK_DESCRIPTION, MODULE_NAME,
+                        Bundle.SevenZipExtractor_zipBombArtifactCreation_text(archiveFile.getName())),
+                new BlackboardAttribute(
+                        TSK_COMMENT, MODULE_NAME,
+                        details));
 
-            if (!blackboard.artifactExists(archiveFile, BlackboardArtifact.Type.TSK_INTERESTING_ITEM, attributes)) {
-                BlackboardArtifact artifact = rootArchive.getArchiveFile().newAnalysisResult(
-                        BlackboardArtifact.Type.TSK_INTERESTING_ITEM, Score.SCORE_LIKELY_NOTABLE, 
-                        null, setName, null, 
-                        attributes)
-                        .getAnalysisResult();
-
-                try {
-                    /*
-                     * post the artifact which will index the artifact for
-                     * keyword search, and fire an event to notify UI of this
-                     * new artifact
-                     */
-                    blackboard.postArtifact(artifact, MODULE_NAME, context.getJobId());
-
-                    String msg = NbBundle.getMessage(SevenZipExtractor.class,
-                            "EmbeddedFileExtractorIngestModule.ArchiveExtractor.isZipBombCheck.warnMsg", archiveFile.getName(), escapedFilePath);//NON-NLS
-
-                    services.postMessage(IngestMessage.createWarningMessage(MODULE_NAME, msg, details));
-
-                } catch (Blackboard.BlackboardException ex) {
-                    logger.log(Level.SEVERE, "Unable to index blackboard artifact " + artifact.getArtifactID(), ex); //NON-NLS
-                    MessageNotifyUtil.Notify.error(
-                            Bundle.SevenZipExtractor_indexError_message(), artifact.getDisplayName());
-                }
-            }
-        } catch (TskCoreException ex) {
-            logger.log(Level.SEVERE, "Error creating blackboard artifact for Zip Bomb Detection for file: " + escapedFilePath, ex); //NON-NLS
-        }
+        String msg = NbBundle.getMessage(SevenZipExtractor.class,
+                "EmbeddedFileExtractorIngestModule.ArchiveExtractor.isZipBombCheck.warnMsg", archiveFile.getName(), escapedFilePath);//NON-NLS
+        findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_INTERESTING_ITEM,
+                Score.SCORE_LIKELY_NOTABLE, MODULE_NAME, getJobId())
+                .on(rootArchive.getArchiveFile())
+                .configuration(setName)
+                .attributes(attributes)
+                .unlessExists(attributes)
+                .onSaved(artifact -> services.postMessage(IngestMessage.createWarningMessage(MODULE_NAME, msg, details)))
+                .build());
     }
 
     /**
@@ -557,8 +546,8 @@ class SevenZipExtractor {
      * @param depthMap    - a concurrent hashmap which keeps track of the depth
      *                    of all nested archives, key of objectID
      */
-    void unpack(AbstractFile archiveFile, ConcurrentHashMap<Long, Archive> depthMap) {
-        unpack(archiveFile, depthMap, null);
+    void unpack(AbstractFile archiveFile, ConcurrentHashMap<Long, Archive> depthMap, FileFindings findings) {
+        unpack(archiveFile, depthMap, null, findings);
     }
 
     /**
@@ -569,13 +558,14 @@ class SevenZipExtractor {
      * @param depthMap    - a concurrent hashmap which keeps track of the depth
      *                    of all nested archives, key of objectID
      * @param password    - the password to use, null for no password
+     * @param findings    - where to report results
      *
      * @return true if unpacking is complete
      */
     @Messages({"SevenZipExtractor.indexError.message=Failed to index encryption detected artifact for keyword search.",
         "# {0} -  rootArchive",
         "SevenZipExtractor.zipBombArtifactCreation.text=Zip Bomb Detected {0}"})
-    boolean unpack(AbstractFile archiveFile, ConcurrentHashMap<Long, Archive> depthMap, String password) {
+    boolean unpack(AbstractFile archiveFile, ConcurrentHashMap<Long, Archive> depthMap, String password, FileFindings findings) {
         boolean unpackSuccessful = true; //initialized to true change to false if any files fail to extract and
         boolean hasEncrypted = false;
         boolean fullEncryption = true;
@@ -591,13 +581,6 @@ class SevenZipExtractor {
         progress = ProgressHandle.createHandle(Bundle.EmbeddedFileExtractorIngestModule_ArchiveExtractor_moduleName());
         //recursion depth check for zip bomb
         Archive parentAr;
-        try {
-            blackboard = Case.getCurrentCaseThrows().getSleuthkitCase().getBlackboard();
-        } catch (NoCurrentCaseException ex) {
-            logger.log(Level.INFO, "Exception while getting open case.", ex); //NON-NLS
-            unpackSuccessful = false;
-            return unpackSuccessful;
-        }
         if (checkForIngestCancellation(archiveFile)) {
             return false;
         }
@@ -628,7 +611,7 @@ class SevenZipExtractor {
                 String details = NbBundle.getMessage(SevenZipExtractor.class,
                         "EmbeddedFileExtractorIngestModule.ArchiveExtractor.unpack.warnDetails.zipBomb",
                         parentAr.getDepth(), FileUtil.escapeFileName(getArchiveFilePath(rootArchive.getArchiveFile())));
-                flagRootArchiveAsZipBomb(rootArchive, archiveFile, details, escapedArchiveFilePath);
+                flagRootArchiveAsZipBomb(rootArchive, archiveFile, details, escapedArchiveFilePath, findings);
                 unpackSuccessful = false;
                 return unpackSuccessful;
             }
@@ -681,7 +664,7 @@ class SevenZipExtractor {
                     return false;
                 }
                 progress.progress(String.format("%s: Analyzing archive metadata and creating local files (%d of %d)", currentArchiveName, inArchiveItemIndex + 1, numItems), 0);
-                if (isZipBombArchiveItemCheck(archiveFile, inArchive, inArchiveItemIndex, depthMap, escapedArchiveFilePath)) {
+                if (isZipBombArchiveItemCheck(archiveFile, inArchive, inArchiveItemIndex, depthMap, escapedArchiveFilePath, findings)) {
                     unpackSuccessful = false;
                     return unpackSuccessful;
                 }
@@ -847,30 +830,12 @@ class SevenZipExtractor {
         //create artifact and send user message
         if (hasEncrypted) {
             String encryptionType = fullEncryption ? ENCRYPTION_FULL : ENCRYPTION_FILE_LEVEL;
-            try {
-                BlackboardArtifact artifact = archiveFile.newAnalysisResult(
-                        new BlackboardArtifact.Type(BlackboardArtifact.ARTIFACT_TYPE.TSK_ENCRYPTION_DETECTED), 
-                        Score.SCORE_NOTABLE, 
-                        null, null, encryptionType, 
-                        Arrays.asList(new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT, MODULE_NAME, encryptionType)))
-                        .getAnalysisResult();
-
-                try {
-                    /*
-                     * post the artifact which will index the artifact for
-                     * keyword search, and fire an event to notify UI of this
-                     * new artifact
-                     */
-                    blackboard.postArtifact(artifact, MODULE_NAME, context.getJobId());
-                } catch (Blackboard.BlackboardException ex) {
-                    logger.log(Level.SEVERE, "Unable to post blackboard artifact " + artifact.getArtifactID(), ex); //NON-NLS
-                    MessageNotifyUtil.Notify.error(
-                            Bundle.SevenZipExtractor_indexError_message(), artifact.getDisplayName());
-                }
-
-            } catch (TskCoreException ex) {
-                logger.log(Level.SEVERE, "Error creating blackboard artifact for encryption detected for file: " + escapedArchiveFilePath, ex); //NON-NLS
-            }
+            findings.addAnalysisResult(AnalysisResultDraft.builder(
+                    new BlackboardArtifact.Type(BlackboardArtifact.ARTIFACT_TYPE.TSK_ENCRYPTION_DETECTED),
+                    Score.SCORE_NOTABLE, MODULE_NAME, getJobId())
+                    .justification(encryptionType)
+                    .attributes(Arrays.asList(new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT, MODULE_NAME, encryptionType)))
+                    .build());
 
             String msg = NbBundle.getMessage(SevenZipExtractor.class,
                     "EmbeddedFileExtractorIngestModule.ArchiveExtractor.unpack.encrFileDetected.msg");

@@ -18,6 +18,10 @@
  */
 package org.sleuthkit.autopsy.modules.pictureanalyzer.impls;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import com.drew.imaging.ImageMetadataReader;
 import com.drew.imaging.ImageProcessingException;
 import com.drew.lang.GeoLocation;
@@ -40,13 +44,10 @@ import java.util.logging.Level;
 import org.apache.commons.lang3.StringUtils;
 import org.openide.util.NbBundle;
 import org.openide.util.lookup.ServiceProvider;
-import org.sleuthkit.autopsy.casemodule.Case;
-import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.datamodel.AbstractFile;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.modules.pictureanalyzer.PictureAnalyzerIngestModuleFactory;
-import org.sleuthkit.datamodel.Blackboard;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.BlackboardAttribute;
 import static org.sleuthkit.datamodel.BlackboardAttribute.ATTRIBUTE_TYPE;
@@ -73,6 +74,15 @@ public class EXIFProcessor implements PictureProcessor {
         "ExifProcessor.userContent.description=EXIF metadata data exists for this file."
     })
     public void process(IngestJobContext context, AbstractFile file) {
+        AnalyzingFileIngestModule.analyzeAndSave(file, (view, findings) -> {
+            analyze(context, view, findings);
+            return null;
+        });
+    }
+
+    @Override
+    public void analyze(IngestJobContext context, FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
         final String MODULE_NAME = PictureAnalyzerIngestModuleFactory.getModuleName();
 
         try (BufferedInputStream bin = new BufferedInputStream(new ReadContentInputStream(file));) {
@@ -147,40 +157,25 @@ public class EXIFProcessor implements PictureProcessor {
                 return;
             }
 
-            final Blackboard blackboard = Case.getCurrentCaseThrows().getSleuthkitCase().getBlackboard();
+            if (!attributes.isEmpty()) {
+                findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_METADATA_EXIF,
+                        Score.SCORE_NONE, MODULE_NAME, context.getJobId())
+                        .attributes(attributes)
+                        .unlessExists(attributes)
+                        .build());
 
-            if (!attributes.isEmpty() && !blackboard.artifactExists(file, BlackboardArtifact.Type.TSK_METADATA_EXIF, attributes)) {
-                List<BlackboardArtifact> artifacts = new ArrayList<>();
-                final BlackboardArtifact exifArtifact = (file.newAnalysisResult(
-                        BlackboardArtifact.Type.TSK_METADATA_EXIF,
-                        Score.SCORE_NONE,
-                        null, null, null,
-                        attributes)).getAnalysisResult();
-                artifacts.add(exifArtifact);
-
-                final BlackboardArtifact userSuspectedArtifact = file.newAnalysisResult(
-                        BlackboardArtifact.Type.TSK_USER_CONTENT_SUSPECTED,
-                        Score.SCORE_UNKNOWN,
-                        null, null, null,
-                        Arrays.asList(new BlackboardAttribute(
-                                BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT,
-                                MODULE_NAME,
-                                Bundle.ExifProcessor_userContent_description())))
-                        .getAnalysisResult();
-                artifacts.add(userSuspectedArtifact);
-
-                try {
-                    blackboard.postArtifacts(artifacts, MODULE_NAME, context.getJobId());
-                } catch (Blackboard.BlackboardException ex) {
-                    logger.log(Level.SEVERE, String.format("Error posting TSK_METADATA_EXIF and TSK_USER_CONTENT_SUSPECTED artifacts for %s (object ID = %d)", file.getName(), file.getId()), ex); //NON-NLS
-                }
+                List<BlackboardAttribute> userContentAttributes = Arrays.asList(new BlackboardAttribute(
+                        BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT,
+                        MODULE_NAME,
+                        Bundle.ExifProcessor_userContent_description()));
+                findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_USER_CONTENT_SUSPECTED,
+                        Score.SCORE_UNKNOWN, MODULE_NAME, context.getJobId())
+                        .attributes(userContentAttributes)
+                        .unlessExists(userContentAttributes)
+                        .build());
             }
-        } catch (TskCoreException ex) {
-            logger.log(Level.SEVERE, String.format("Error creating TSK_METADATA_EXIF and TSK_USER_CONTENT_SUSPECTED artifacts for %s (object ID = %d)", file.getName(), file.getId()), ex); //NON-NLS
         } catch (IOException | ImageProcessingException ex) {
             logger.log(Level.WARNING, String.format("Error parsing %s (object ID = %d), presumed corrupt", file.getName(), file.getId()), ex); //NON-NLS
-        } catch (NoCurrentCaseException ex) {
-            logger.log(Level.SEVERE, String.format("Error processing %s (object ID = %d)", file.getName(), file.getId()), ex); //NON-NLS
         }
     }
 

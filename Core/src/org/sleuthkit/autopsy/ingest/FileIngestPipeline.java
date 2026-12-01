@@ -22,14 +22,14 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import org.openide.util.NbBundle;
 import org.sleuthkit.autopsy.casemodule.Case;
-import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
+
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.datamodel.AbstractFile;
 import org.sleuthkit.datamodel.SleuthkitCase;
-import org.sleuthkit.datamodel.SleuthkitCase.CaseDbTransaction;
 import org.sleuthkit.datamodel.TskCoreException;
 
 /**
@@ -41,12 +41,11 @@ import org.sleuthkit.datamodel.TskCoreException;
 })
 final class FileIngestPipeline extends IngestPipeline<FileIngestTask> {
 
-    private static final int FILE_BATCH_SIZE = 500;
     private static final String SAVE_RESULTS_ACTIVITY = Bundle.FileIngestPipeline_SaveResults_Activity();
     private static final Logger logger = Logger.getLogger(FileIngestPipeline.class.getName());
     private static final IngestManager ingestManager = IngestManager.getInstance();
     private final IngestJobExecutor ingestJobExecutor;
-    private final List<AbstractFile> fileBatch;
+    private FileFindings findings; // Of the file in the pipeline. A pipeline is used by one thread at a time.
 
     /**
      * Constructs a pipeline of file ingest modules for executing file ingest
@@ -61,7 +60,6 @@ final class FileIngestPipeline extends IngestPipeline<FileIngestTask> {
     FileIngestPipeline(IngestJobExecutor ingestJobExecutor, List<IngestModuleTemplate> moduleTemplates) {
         super(ingestJobExecutor, moduleTemplates);
         this.ingestJobExecutor = ingestJobExecutor;
-        fileBatch = new ArrayList<>();
     }
 
     @Override
@@ -69,25 +67,30 @@ final class FileIngestPipeline extends IngestPipeline<FileIngestTask> {
         Optional<IngestPipeline.PipelineModule<FileIngestTask>> module = Optional.empty();
         if (template.isFileIngestModuleTemplate()) {
             FileIngestModule ingestModule = template.createFileIngestModule();
-            module = Optional.of(new FileIngestPipelineModule(ingestModule, template.getModuleName()));
+            module = Optional.of(new FileIngestPipelineModule(ingestModule, template.getModuleName(), () -> findings));
         }
         return module;
     }
 
     @Override
     void prepareForTask(FileIngestTask task) throws IngestPipelineException {
+        try {
+            findings = new FileFindings(task.getFile());
+        } catch (TskCoreException ex) {
+            throw new IngestPipelineException(String.format("Failed to get file (file objId = %d)", task.getFileId()), ex); //NON-NLS
+        }
     }
 
     @Override
     void cleanUpAfterTask(FileIngestTask task) throws IngestPipelineException {
         try {
-            ingestManager.setIngestTaskProgress(task, SAVE_RESULTS_ACTIVITY);
-            AbstractFile file = task.getFile();
-            file.close();
-            cacheFileForBatchUpdate(file);
-        } catch (TskCoreException ex) {
-            throw new IngestPipelineException(String.format("Failed to get file (file objId = %d)", task.getFileId()), ex); //NON-NLS
+            if (findings != null) {
+                ingestManager.setIngestTaskProgress(task, SAVE_RESULTS_ACTIVITY);
+                findings.getFile().close();
+                ingestJobExecutor.getFileResultsWriter().submit(findings);
+            }
         } finally {
+            findings = null;
             ingestManager.setIngestTaskProgressCompleted(task);
         }
     }
@@ -95,83 +98,55 @@ final class FileIngestPipeline extends IngestPipeline<FileIngestTask> {
     @Override
     List<IngestModuleError> shutDown() {
         List<IngestModuleError> errors = new ArrayList<>();
-        Date start = new Date();
-        try {
-            updateBatchedFiles();
-        } catch (IngestPipelineException ex) {
+        FileResultsWriter writer = ingestJobExecutor.getFileResultsWriter();
+        writer.flush();
+        for (Exception ex : writer.takeFailures()) {
             errors.add(new IngestModuleError(SAVE_RESULTS_ACTIVITY, ex));
         }
-        Date finish = new Date();
-        ingestManager.incrementModuleRunTime(SAVE_RESULTS_ACTIVITY, finish.getTime() - start.getTime());
         errors.addAll(super.shutDown());
         return errors;
     }
 
     /**
-     * Adds a file to a file cache used to update the case database with any new
-     * properties added to the files in the cache by the ingest modules that
-     * processed them. If adding the file to the cache fills the cache, a batch
-     * update is done immediately.
+     * Saves what the pipelines of a job found about a batch of files: the
+     * changed file properties first, then the analysis results, which are
+     * posted once saved. Runs on the thread of the job's FileResultsWriter.
      *
-     * @param file The file.
+     * @param ingestJobExecutor The job.
+     * @param batch             The findings.
      *
-     * @throws IngestPipelineException if the case database update fails.
+     * @throws Exception if some of the findings could not be saved.
      */
-    private void cacheFileForBatchUpdate(AbstractFile file) throws IngestPipelineException {
-        /*
-         * Only one file ingest thread at a time will try to access the file
-         * cache. The synchronization here is to ensure visibility of the files
-         * in all of the threads that share the cache, rather than to prevent
-         * simultaneous access in multiple threads.
-         */
-        synchronized (fileBatch) {
-            fileBatch.add(file);
-            if (fileBatch.size() >= FILE_BATCH_SIZE) {
-                updateBatchedFiles();
+    static void saveFindings(IngestJobExecutor ingestJobExecutor, List<FileFindings> batch) throws Exception {
+        long start = System.currentTimeMillis();
+        try {
+            SleuthkitCase caseDb = Case.getCurrentCaseThrows().getSleuthkitCase();
+            FindingsSaver saver = new FindingsSaver(caseDb);
+            boolean saveFiles = !ingestJobExecutor.isCancelled();
+            Exception failure = null;
+            if (saveFiles) {
+                try {
+                    saver.saveFiles(batch);
+                } catch (TskCoreException ex) {
+                    saveFiles = false;
+                    failure = new IngestPipelineException("Failed to save updated properties for cached files from tasks", ex); //NON-NLS
+                }
             }
-        }
-    }
-
-    /**
-     * Updates the case database with new properties added to the files in the
-     * cache by the ingest modules that processed them.
-     *
-     * @throws IngestPipelineException if the case database update fails.
-     */
-    private void updateBatchedFiles() throws IngestPipelineException {
-        /*
-         * Only one file ingest thread at a time will try to access the file
-         * cache. The synchronization here is to ensure visibility of the files
-         * in all of the threads that share the cache, rather than to prevent
-         * simultaneous access in multiple threads.
-         */
-        synchronized (fileBatch) {
-            CaseDbTransaction transaction = null;
             try {
-                if (!ingestJobExecutor.isCancelled()) {
-                    Case currentCase = Case.getCurrentCaseThrows();
-                    SleuthkitCase caseDb = currentCase.getSleuthkitCase();
-                    transaction = caseDb.beginTransaction();
-                    for (AbstractFile file : fileBatch) {
-                        file.save(transaction);
-                    }
-                    transaction.commit();
-                    for (AbstractFile file : fileBatch) {
-                        IngestManager.getInstance().fireFileIngestDone(file);
-                    }
-                }
-            } catch (NoCurrentCaseException | TskCoreException ex) {
-                if (transaction != null) {
-                    try {
-                        transaction.rollback();
-                    } catch (TskCoreException ex1) {
-                        logger.log(Level.SEVERE, "Error rolling back transaction after failure to save updated properties for cached files from tasks", ex1);
-                    }
-                }
-                throw new IngestPipelineException("Failed to save updated properties for cached files from tasks", ex); //NON-NLS                
-            } finally {
-                fileBatch.clear();
+                FindingsSaver.publish(caseDb.getBlackboard(), saver.saveResults(batch));
+            } catch (TskCoreException | RuntimeException ex) {
+                failure = ex;
             }
+            if (saveFiles) {
+                for (FileFindings fileFindings : batch) {
+                    IngestManager.getInstance().fireFileIngestDone(fileFindings.getFile());
+                }
+            }
+            if (failure != null) {
+                throw failure;
+            }
+        } finally {
+            IngestManager.getInstance().incrementModuleRunTime(SAVE_RESULTS_ACTIVITY, System.currentTimeMillis() - start);
         }
     }
 
@@ -182,6 +157,7 @@ final class FileIngestPipeline extends IngestPipeline<FileIngestTask> {
     static final class FileIngestPipelineModule extends IngestPipeline.PipelineModule<FileIngestTask> {
 
         private final FileIngestModule module;
+        private final Supplier<FileFindings> currentFindings;
 
         /**
          * Constructs a wrapper that adds ingest infrastructure operations to a
@@ -191,9 +167,10 @@ final class FileIngestPipeline extends IngestPipeline<FileIngestTask> {
          * @param module      The module.
          * @param displayName The display name of the module.
          */
-        FileIngestPipelineModule(FileIngestModule module, String displayName) {
+        FileIngestPipelineModule(FileIngestModule module, String displayName, Supplier<FileFindings> currentFindings) {
             super(module, displayName);
             this.module = module;
+            this.currentFindings = currentFindings;
         }
 
         @Override
@@ -205,7 +182,11 @@ final class FileIngestPipeline extends IngestPipeline<FileIngestTask> {
                 throw new IngestModuleException(String.format("Failed to get file (file objId = %d)", task.getFileId()), ex); //NON-NLS
             }
             ingestManager.setIngestTaskProgress(task, getDisplayName());
-            module.process(file);
+            if (module instanceof AnalyzingFileIngestModule) {
+                ((AnalyzingFileIngestModule) module).analyze(new FileView(file), currentFindings.get());
+            } else {
+                module.process(file);
+            }
         }
 
     }

@@ -18,6 +18,9 @@
  */
 package org.sleuthkit.autopsy.modules.photoreccarver;
 
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.io.IOException;
 import java.lang.ProcessBuilder.Redirect;
@@ -51,7 +54,6 @@ import org.sleuthkit.autopsy.coreutils.MessageNotifyUtil;
 import org.sleuthkit.autopsy.coreutils.PlatformUtil;
 import org.sleuthkit.autopsy.coreutils.UNCPathUtilities;
 import org.sleuthkit.autopsy.datamodel.ContentUtils;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.FileIngestModuleProcessTerminator;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
@@ -84,7 +86,7 @@ import org.sleuthkit.datamodel.VirtualDirectory;
     "cannotRunExecutable.message=Unable to execute PhotoRec.",
     "PhotoRecIngestModule.nonHostnameUNCPathUsed=PhotoRec cannot operate with a UNC path containing IP addresses."
 })
-final class PhotoRecCarverFileIngestModule implements FileIngestModule {
+final class PhotoRecCarverFileIngestModule implements AnalyzingFileIngestModule {
 
     static final boolean DEFAULT_CONFIG_KEEP_CORRUPTED_FILES = false;
     static final PhotoRecCarverIngestJobSettings.ExtensionFilterOption DEFAULT_CONFIG_EXTENSION_FILTER
@@ -270,7 +272,8 @@ final class PhotoRecCarverFileIngestModule implements FileIngestModule {
      * @inheritDoc
      */
     @Override
-    public IngestModule.ProcessResult process(AbstractFile file) {
+    public IngestModule.ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
         // Skip everything except unallocated space files.
         if (file.getType() != TskData.TSK_DB_FILES_TYPE_ENUM.UNALLOC_BLOCKS) {
             return IngestModule.ProcessResult.OK;

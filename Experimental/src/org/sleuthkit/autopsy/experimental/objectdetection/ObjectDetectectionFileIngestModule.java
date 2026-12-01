@@ -18,6 +18,10 @@
  */
 package org.sleuthkit.autopsy.experimental.objectdetection;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -38,7 +42,6 @@ import org.sleuthkit.autopsy.corelibs.OpenCvLoader;
 import org.sleuthkit.autopsy.coreutils.ImageUtils;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.coreutils.PlatformUtil;
-import org.sleuthkit.autopsy.ingest.FileIngestModuleAdapter;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
 import org.sleuthkit.autopsy.ingest.IngestModule;
@@ -54,7 +57,7 @@ import org.sleuthkit.datamodel.TskCoreException;
 /**
  * Data source module to detect objects in images.
  */
-public class ObjectDetectectionFileIngestModule extends FileIngestModuleAdapter {
+public class ObjectDetectectionFileIngestModule implements AnalyzingFileIngestModule {
 
     private final static String MODULE_NAME = ObjectDetectionModuleFactory.getModuleName();
     private final static Logger logger = Logger.getLogger(ObjectDetectectionFileIngestModule.class.getName());
@@ -114,7 +117,8 @@ public class ObjectDetectectionFileIngestModule extends FileIngestModuleAdapter 
 
     @Messages({"# {0} - detectionCount", "ObjectDetectionFileIngestModule.classifierDetection.text=Classifier detected {0} object(s)"})
     @Override
-    public ProcessResult process(AbstractFile file) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
         if (!classifiers.isEmpty() && ImageUtils.isImageThumbnailSupported(file)) {
             //Any image we can create a thumbnail for is one we should apply the classifiers to 
 
@@ -162,31 +166,15 @@ public class ObjectDetectectionFileIngestModule extends FileIngestModuleAdapter 
 
                 if (!detectionRectangles.empty()) {
                     //if any detections occurred create an artifact for this classifier and file combination
-                    try {
-                        List<BlackboardAttribute> attributes = Arrays.asList(
-                                new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_DESCRIPTION, MODULE_NAME, classifierKey),
-                                new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT, MODULE_NAME, 
-                                        Bundle.ObjectDetectionFileIngestModule_classifierDetection_text((int) detectionRectangles.size().height))
-                        );
-                        
-                        BlackboardArtifact artifact = file.newAnalysisResult(
-                                BlackboardArtifact.Type.TSK_OBJECT_DETECTED, Score.SCORE_UNKNOWN, null, null, null, attributes)
-                                .getAnalysisResult();
-                        
-                        try {
-                            /*
-                             * Index the artifact for keyword search.
-                             */
-                            blackboard.postArtifact(artifact, MODULE_NAME, jobId);
-                        } catch (Blackboard.BlackboardException ex) {
-                            logger.log(Level.SEVERE, "Unable to index blackboard artifact " + artifact.getArtifactID(), ex); //NON-NLS
-                        }
-                    } catch (TskCoreException ex) {
-                        logger.log(Level.SEVERE, String.format("Failed to create blackboard artifact for '%s'.", file.getParentPath() + file.getName()), ex); //NON-NLS
-                        detectionRectangles.release();
-                        originalImage.release();
-                        return IngestModule.ProcessResult.ERROR;
-                    }
+                    List<BlackboardAttribute> attributes = Arrays.asList(
+                            new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_DESCRIPTION, MODULE_NAME, classifierKey),
+                            new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT, MODULE_NAME,
+                                    Bundle.ObjectDetectionFileIngestModule_classifierDetection_text((int) detectionRectangles.size().height))
+                    );
+                    findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_OBJECT_DETECTED,
+                            Score.SCORE_UNKNOWN, MODULE_NAME, jobId)
+                            .attributes(attributes)
+                            .build());
                 }
             }
             detectionRectangles.release();

@@ -18,6 +18,8 @@
  */
 package org.sleuthkit.autopsy.modules.filetypeid;
 
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -190,6 +192,41 @@ public class FileTypeDetector {
             // optional parameter attached.
             return removeOptionalParameter(mimeType);
         }
+        mimeType = detectMIMEType(file);
+
+        /*
+         * Documented side effect: write the result to the AbstractFile object.
+         */
+        file.setMIMEType(mimeType);
+
+        return mimeType;
+    }
+
+    /**
+     * Gets the MIME type of a file for an analyzing ingest module: reports it
+     * to the findings of the file if the file has no type yet.
+     *
+     * @param file     The file.
+     * @param findings Where to report a newly detected type.
+     *
+     * @return A MIME type name, as for getMIMEType(AbstractFile).
+     */
+    public String getMIMEType(FileView file, FileFindings findings) {
+        String mimeType = file.getMIMEType();
+        if (null != mimeType) {
+            return removeOptionalParameter(mimeType);
+        }
+        mimeType = detectMIMEType(file.getContent());
+        findings.setMIMEType(mimeType);
+        return mimeType;
+    }
+
+    /**
+     * Detects the MIME type of a file by inspecting it, without changing the
+     * AbstractFile object.
+     */
+    private String detectMIMEType(AbstractFile file) {
+        String mimeType = null;
         /*
          * Mark non-regular files (refer to TskData.TSK_FS_META_TYPE_ENUM),
          * zero-sized files, unallocated space, and unused blocks (refer to
@@ -308,11 +345,6 @@ public class FileTypeDetector {
             }
         }
 
-        /*
-         * Documented side effect: write the result to the AbstractFile object.
-         */
-        file.setMIMEType(mimeType);
-        
         return mimeType;
     }
 

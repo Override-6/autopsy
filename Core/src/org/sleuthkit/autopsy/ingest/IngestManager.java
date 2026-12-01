@@ -708,11 +708,16 @@ public class IngestManager implements IngestProgressSnapshotProvider {
                 handle.cancel(true);
             });
         }
+        List<IngestJob> jobs;
         synchronized (ingestJobsById) {
-            this.ingestJobsById.values().forEach((job) -> {
-                job.cancel(reason);
-            });
+            jobs = new ArrayList<>(ingestJobsById.values());
         }
+        /*
+         * Cancel without holding the lock: cancelling a job may wait for its
+         * results to be saved and posted, and handling posted results takes the
+         * lock.
+         */
+        jobs.forEach(job -> job.cancel(reason));
     }
 
     /**

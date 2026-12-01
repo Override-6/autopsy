@@ -18,6 +18,11 @@
  */
 package org.sleuthkit.autopsy.modules.hashdatabase;
 
+import java.util.Collections;
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -31,16 +36,13 @@ import org.openide.util.NbBundle.Messages;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
-import org.sleuthkit.autopsy.coreutils.MessageNotifyUtil;
 import org.sleuthkit.autopsy.healthmonitor.HealthMonitor;
 import org.sleuthkit.autopsy.healthmonitor.TimingMetric;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
 import org.sleuthkit.autopsy.ingest.IngestModuleReferenceCounter;
 import org.sleuthkit.autopsy.ingest.IngestServices;
 import org.sleuthkit.autopsy.modules.hashdatabase.HashDbManager.HashDb;
 import org.sleuthkit.datamodel.AbstractFile;
-import org.sleuthkit.datamodel.Blackboard;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.BlackboardAttribute;
 import org.sleuthkit.datamodel.BlackboardAttribute.ATTRIBUTE_TYPE;
@@ -63,7 +65,7 @@ import org.sleuthkit.datamodel.TskException;
     "# {0} - fileName", "HashDbIngestModule.lookingUpKnownBadHashValueErr=Error encountered while looking up notable hash value for {0}.",
     "# {0} - fileName", "HashDbIngestModule.lookingUpNoChangeHashValueErr=Error encountered while looking up no change hash value for {0}.",
     "# {0} - fileName", "HashDbIngestModule.lookingUpKnownHashValueErr=Error encountered while looking up known hash value for {0}.",})
-public class HashDbIngestModule implements FileIngestModule {
+public class HashDbIngestModule implements AnalyzingFileIngestModule {
 
     private static final Logger logger = Logger.getLogger(HashDbIngestModule.class.getName());
 
@@ -87,7 +89,6 @@ public class HashDbIngestModule implements FileIngestModule {
     private long jobId;
     private static final HashMap<Long, IngestJobTotals> totalsForIngestJobs = new HashMap<>();
     private static final IngestModuleReferenceCounter refCounter = new IngestModuleReferenceCounter();
-    private Blackboard blackboard;
 
     /**
      * A container of values for storing ingest metrics for the job.
@@ -192,13 +193,8 @@ public class HashDbIngestModule implements FileIngestModule {
         "HashDbIngestModule.errorMessage.lookingForFileArtifacts=Error encountered while looking for existing artifacts for {0}."
     })
     @Override
-    public ProcessResult process(AbstractFile file) {
-        try {
-            blackboard = Case.getCurrentCaseThrows().getSleuthkitCase().getBlackboard();
-        } catch (NoCurrentCaseException ex) {
-            logger.log(Level.SEVERE, "Exception while getting open case.", ex); //NON-NLS
-            return ProcessResult.ERROR;
-        }
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
 
         if (shouldSkip(file)) {
             return ProcessResult.OK;
@@ -209,7 +205,7 @@ public class HashDbIngestModule implements FileIngestModule {
 
         // calc hash values
         try {
-            calculateHashes(file, totals);
+            calculateHashes(file, totals, findings);
         } catch (TskCoreException ex) {
             logger.log(Level.WARNING, String.format("Error calculating hash of file '%s' (id=%d).", file.getName(), file.getId()), ex); //NON-NLS
             services.postMessage(IngestMessage.createErrorMessage(
@@ -225,7 +221,7 @@ public class HashDbIngestModule implements FileIngestModule {
 
         // look up in notable first
         FindInHashsetsResult knownBadResult = findInHashsets(file, totals.totalKnownBadCount,
-                totals.totalLookuptime, knownBadHashSets, TskData.FileKnown.BAD, knownBadLookupError);
+                totals.totalLookuptime, knownBadHashSets, TskData.FileKnown.BAD, knownBadLookupError, findings);
 
         boolean foundBad = knownBadResult.isFound();
         if (knownBadResult.isError()) {
@@ -234,7 +230,7 @@ public class HashDbIngestModule implements FileIngestModule {
 
         // look up no change items next
         FindInHashsetsResult noChangeResult = findInHashsets(file, totals.totalNoChangeCount,
-                totals.totalLookuptime, noChangeHashSets, TskData.FileKnown.UNKNOWN, noChangeLookupError);
+                totals.totalLookuptime, noChangeHashSets, TskData.FileKnown.UNKNOWN, noChangeLookupError, findings);
 
         if (noChangeResult.isError()) {
             ret = ProcessResult.ERROR;
@@ -248,7 +244,7 @@ public class HashDbIngestModule implements FileIngestModule {
                 try {
                     long lookupstart = System.currentTimeMillis();
                     if (db.lookupMD5Quick(file)) {
-                        file.setKnown(TskData.FileKnown.KNOWN);
+                        findings.setKnown(TskData.FileKnown.KNOWN);
                         break;
                     }
                     long delta = (System.currentTimeMillis() - lookupstart);
@@ -367,7 +363,8 @@ public class HashDbIngestModule implements FileIngestModule {
      *         error during the operation.
      */
     private FindInHashsetsResult findInHashsets(AbstractFile file, AtomicLong totalCount, AtomicLong totalLookupTime,
-            List<HashDb> hashSets, TskData.FileKnown statusIfFound, Function<AbstractFile, String> lookupErrorMessage) {
+            List<HashDb> hashSets, TskData.FileKnown statusIfFound, Function<AbstractFile, String> lookupErrorMessage,
+            FileFindings findings) {
 
         boolean found = false;
         boolean wasError = false;
@@ -379,11 +376,8 @@ public class HashDbIngestModule implements FileIngestModule {
                     found = true;
 
                     totalCount.incrementAndGet();
-                    file.setKnown(statusIfFound);
-                    String comment = generateComment(hashInfo);
-                    if (!createArtifactIfNotExists(file, comment, db)) {
-                        wasError = true;
-                    }
+                    findings.setKnown(statusIfFound);
+                    reportHashSetHit(file, generateComment(hashInfo), db, findings);
                 }
                 long delta = (System.currentTimeMillis() - lookupstart);
                 totalLookupTime.addAndGet(delta);
@@ -422,36 +416,29 @@ public class HashDbIngestModule implements FileIngestModule {
     }
 
     /**
-     * Creates a BlackboardArtifact if artifact does not already exist.
+     * Reports a hash set hit, which becomes an analysis result unless the file
+     * already has one for the hash set.
      *
-     * @param file        The file that had a hash hit.
-     * @param comment     The comment to associate with this artifact.
-     * @param db          the database in which this file was found.
-     *
-     * @return True if the operation occurred successfully and without error.
+     * @param file     The file that had a hash hit.
+     * @param comment  The comment to associate with the result.
+     * @param db       The database in which this file was found.
+     * @param findings The findings of the file.
      */
-    private boolean createArtifactIfNotExists(AbstractFile file, String comment, HashDb db) {
-        /*
-         * We have a match. Now create an artifact if it is determined that one
-         * hasn't been created yet.
-         */
-        List<BlackboardAttribute> attributesList = new ArrayList<>();
-        attributesList.add(new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_SET_NAME, HashLookupModuleFactory.getModuleName(), db.getDisplayName()));
-        try {
-            Blackboard tskBlackboard = skCase.getBlackboard();
-            if (tskBlackboard.artifactExists(file, BlackboardArtifact.Type.TSK_HASHSET_HIT, attributesList) == false) {
-                postHashSetHitToBlackboard(file, file.getMd5Hash(), db, comment);
-            }
-        } catch (TskCoreException ex) {
-            logger.log(Level.SEVERE, String.format(
-                    "A problem occurred while checking for existing artifacts for file '%s' (id=%d).", file.getName(), file.getId()), ex); //NON-NLS
-            services.postMessage(IngestMessage.createErrorMessage(
-                    HashLookupModuleFactory.getModuleName(),
-                    Bundle.HashDbIngestModule_dialogTitle_errorFindingArtifacts(file.getName()),
-                    Bundle.HashDbIngestModule_errorMessage_lookingForFileArtifacts(file.getName())));
-            return false;
-        }
-        return true;
+    private void reportHashSetHit(AbstractFile file, String comment, HashDb db, FileFindings findings) {
+        String moduleName = HashLookupModuleFactory.getModuleName();
+        String md5Hash = file.getMd5Hash();
+        List<BlackboardAttribute> attributes = Arrays.asList(
+                new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_SET_NAME, moduleName, db.getDisplayName()),
+                new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_HASH_MD5, moduleName, md5Hash),
+                new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_COMMENT, moduleName, comment));
+        findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_HASHSET_HIT,
+                getScore(db.getKnownFilesType()), moduleName, jobId)
+                .configuration(db.getDisplayName())
+                .attributes(attributes)
+                .unlessExists(Collections.singletonList(
+                        new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_SET_NAME, moduleName, db.getDisplayName())))
+                .onSaved(artifact -> postHashSetHitMessage(file.getName(), md5Hash, db, artifact))
+                .build());
     }
 
     /**
@@ -461,7 +448,7 @@ public class HashDbIngestModule implements FileIngestModule {
      * @param file   The file in order to determine the hash.
      * @param totals The timing metrics for this process.
      */
-    private void calculateHashes(AbstractFile file, IngestJobTotals totals) throws TskCoreException {
+    private void calculateHashes(AbstractFile file, IngestJobTotals totals, FileFindings findings) throws TskCoreException {
         
         // First check if we've already calculated the hashes.
         String md5Hash = file.getMd5Hash();
@@ -488,14 +475,15 @@ public class HashDbIngestModule implements FileIngestModule {
         }
         for (HashUtility.HashResult hash : newHashResults) {
             if (hash.getType().equals(HashUtility.HashType.MD5)) {
-                file.setMd5Hash(hash.getValue());
+                findings.setMd5Hash(hash.getValue());
             } else if (hash.getType().equals(HashUtility.HashType.SHA256)) {
-                file.setSha256Hash(hash.getValue());
+                findings.setSha256Hash(hash.getValue());
             }
         }
         long delta = (System.currentTimeMillis() - calcstart);
         totals.totalCalctime.addAndGet(delta);
     }
+
 
     /**
      * Converts HashDb.KnownFilesType to a Score to be used to create an analysis result.
@@ -517,83 +505,45 @@ public class HashDbIngestModule implements FileIngestModule {
         }
     }
     /**
-     * Post a hash set hit to the blackboard.
-     *
-     * @param abstractFile     The file to be processed.
-     * @param md5Hash          The MD5 hash value of the file.
-     * @param db               The database in which this file was found.
-     * @param comment          A comment to be attached to the artifact.
+     * Makes an ingest inbox message about a saved hit, if the hash set asks for
+     * messages.
      */
-    @Messages({
-        "HashDbIngestModule.indexError.message=Failed to index hashset hit artifact for keyword search."
-    })
-    private void postHashSetHitToBlackboard(AbstractFile abstractFile, String md5Hash, HashDb db, String comment) {
-        try {
-            String moduleName = HashLookupModuleFactory.getModuleName();
-            
-            List<BlackboardAttribute> attributes = Arrays.asList(
-                new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_SET_NAME, moduleName, db.getDisplayName()),
-                new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_HASH_MD5, moduleName, md5Hash),
-                new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_COMMENT, moduleName, comment)
-            );
+    private void postHashSetHitMessage(String fileName, String md5Hash, HashDb db, BlackboardArtifact artifact) {
+        if (db.getSendIngestMessages()) {
+            StringBuilder detailsSb = new StringBuilder();
+            //details
+            detailsSb.append("<table border='0' cellpadding='4' width='280'>"); //NON-NLS
+            //hit
+            detailsSb.append("<tr>"); //NON-NLS
+            detailsSb.append("<th>") //NON-NLS
+                    .append(NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.fileName"))
+                    .append("</th>"); //NON-NLS
+            detailsSb.append("<td>") //NON-NLS
+                    .append(fileName)
+                    .append("</td>"); //NON-NLS
+            detailsSb.append("</tr>"); //NON-NLS
 
-            // BlackboardArtifact.Type artifactType, Score score, String conclusion, String configuration, String justification, Collection<BlackboardAttribute> attributesList
-            BlackboardArtifact badFile = abstractFile.newAnalysisResult(
-                    BlackboardArtifact.Type.TSK_HASHSET_HIT, getScore(db.getKnownFilesType()), 
-                    null, db.getDisplayName(), null,
-                    attributes
-            ).getAnalysisResult();
+            detailsSb.append("<tr>"); //NON-NLS
+            detailsSb.append("<th>") //NON-NLS
+                    .append(NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.md5Hash"))
+                    .append("</th>"); //NON-NLS
+            detailsSb.append("<td>").append(md5Hash).append("</td>"); //NON-NLS
+            detailsSb.append("</tr>"); //NON-NLS
 
-            try {
-                /*
-                 * post the artifact which will index the artifact for keyword
-                 * search, and fire an event to notify UI of this new artifact
-                 */
-                blackboard.postArtifact(badFile, moduleName, jobId);
-            } catch (Blackboard.BlackboardException ex) {
-                logger.log(Level.SEVERE, "Unable to index blackboard artifact " + badFile.getArtifactID(), ex); //NON-NLS
-                MessageNotifyUtil.Notify.error(
-                        Bundle.HashDbIngestModule_indexError_message(), badFile.getDisplayName());
-            }
+            detailsSb.append("<tr>"); //NON-NLS
+            detailsSb.append("<th>") //NON-NLS
+                    .append(NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.hashsetName"))
+                    .append("</th>"); //NON-NLS
+            detailsSb.append("<td>").append(db.getDisplayName()).append("</td>"); //NON-NLS
+            detailsSb.append("</tr>"); //NON-NLS
 
-            if (db.getSendIngestMessages()) {
-                StringBuilder detailsSb = new StringBuilder();
-                //details
-                detailsSb.append("<table border='0' cellpadding='4' width='280'>"); //NON-NLS
-                //hit
-                detailsSb.append("<tr>"); //NON-NLS
-                detailsSb.append("<th>") //NON-NLS
-                        .append(NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.fileName"))
-                        .append("</th>"); //NON-NLS
-                detailsSb.append("<td>") //NON-NLS
-                        .append(abstractFile.getName())
-                        .append("</td>"); //NON-NLS
-                detailsSb.append("</tr>"); //NON-NLS
+            detailsSb.append("</table>"); //NON-NLS
 
-                detailsSb.append("<tr>"); //NON-NLS
-                detailsSb.append("<th>") //NON-NLS
-                        .append(NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.md5Hash"))
-                        .append("</th>"); //NON-NLS
-                detailsSb.append("<td>").append(md5Hash).append("</td>"); //NON-NLS
-                detailsSb.append("</tr>"); //NON-NLS
-
-                detailsSb.append("<tr>"); //NON-NLS
-                detailsSb.append("<th>") //NON-NLS
-                        .append(NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.hashsetName"))
-                        .append("</th>"); //NON-NLS
-                detailsSb.append("<td>").append(db.getDisplayName()).append("</td>"); //NON-NLS
-                detailsSb.append("</tr>"); //NON-NLS
-
-                detailsSb.append("</table>"); //NON-NLS
-
-                services.postMessage(IngestMessage.createDataMessage(HashLookupModuleFactory.getModuleName(),
-                        NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.knownBadMsg", abstractFile.getName()),
-                        detailsSb.toString(),
-                        abstractFile.getName() + md5Hash,
-                        badFile));
-            }
-        } catch (TskException ex) {
-            logger.log(Level.WARNING, "Error creating blackboard artifact", ex); //NON-NLS
+            services.postMessage(IngestMessage.createDataMessage(HashLookupModuleFactory.getModuleName(),
+                    NbBundle.getMessage(this.getClass(), "HashDbIngestModule.postToBB.knownBadMsg", fileName),
+                    detailsSb.toString(),
+                    fileName + md5Hash,
+                    artifact));
         }
     }
 

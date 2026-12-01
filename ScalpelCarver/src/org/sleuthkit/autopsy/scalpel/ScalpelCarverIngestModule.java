@@ -18,6 +18,9 @@
  */
 package org.sleuthkit.autopsy.scalpel;
 
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -28,7 +31,6 @@ import org.openide.util.NbBundle;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.coreutils.PlatformUtil;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestServices;
 import org.sleuthkit.autopsy.ingest.ModuleContentEvent;
@@ -49,7 +51,7 @@ import org.sleuthkit.datamodel.Volume;
 /**
  * Scalpel carving ingest module
  */
-class ScalpelCarverIngestModule implements FileIngestModule {
+class ScalpelCarverIngestModule implements AnalyzingFileIngestModule {
 
     private static final Logger logger = Logger.getLogger(ScalpelCarverIngestModule.class.getName());
     private final String MODULE_OUTPUT_DIR_NAME = "ScalpelCarver"; //NON-NLS
@@ -113,7 +115,8 @@ class ScalpelCarverIngestModule implements FileIngestModule {
     }
 
     @Override
-    public ProcessResult process(AbstractFile abstractFile) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile abstractFile = view.getContent();
         ScalpelCarver.init();
 
         if (!initialized) {

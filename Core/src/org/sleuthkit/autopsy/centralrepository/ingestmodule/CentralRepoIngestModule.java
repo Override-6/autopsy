@@ -18,6 +18,9 @@
  */
 package org.sleuthkit.autopsy.centralrepository.ingestmodule;
 
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -36,21 +39,20 @@ import org.sleuthkit.autopsy.centralrepository.datamodel.CentralRepoException;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.healthmonitor.HealthMonitor;
 import org.sleuthkit.autopsy.healthmonitor.TimingMetric;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestModuleReferenceCounter;
 import org.sleuthkit.datamodel.AbstractFile;
 import org.sleuthkit.datamodel.HashUtility;
 import org.sleuthkit.datamodel.TskData;
 import org.sleuthkit.autopsy.centralrepository.datamodel.CentralRepository;
-import static org.sleuthkit.autopsy.centralrepository.ingestmodule.CentralRepoIngestModuleUtils.makePrevNotableAnalysisResult;
+import static org.sleuthkit.autopsy.centralrepository.ingestmodule.CentralRepoIngestModuleUtils.draftPrevNotableAnalysisResult;
 
 /**
  * A file ingest module that adds correlation attributes for files to the
  * central repository, and makes previously notable analysis results for files
  * marked as notable in other cases.
  */
-final class CentralRepoIngestModule implements FileIngestModule {
+final class CentralRepoIngestModule implements AnalyzingFileIngestModule {
 
     private static final Logger logger = Logger.getLogger(CentralRepoIngestModule.class.getName());
     private static final IngestModuleReferenceCounter refCounter = new IngestModuleReferenceCounter();
@@ -75,7 +77,8 @@ final class CentralRepoIngestModule implements FileIngestModule {
     }    
     
     @Override
-    public ProcessResult process(AbstractFile abstractFile) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile abstractFile = view.getContent();
         if (!flagNotableItems && !saveCorrAttrInstances) {
             return ProcessResult.OK;
         }
@@ -113,7 +116,7 @@ final class CentralRepoIngestModule implements FileIngestModule {
                 otherCases.addAll(centralRepo.getListCasesHavingArtifactInstancesKnownBad(filesType, md5));
                 HealthMonitor.submitTimingMetric(timingMetric);
                 if (!otherCases.isEmpty()) {
-                    makePrevNotableAnalysisResult(abstractFile, otherCases, filesType, md5, context.getDataSource().getId(), context.getJobId());
+                    findings.addAnalysisResult(draftPrevNotableAnalysisResult(abstractFile, otherCases, filesType, md5, context.getJobId()));
                 }
             } catch (CentralRepoException ex) {
                 logger.log(Level.SEVERE, "Error searching database for artifact.", ex); // NON-NLS

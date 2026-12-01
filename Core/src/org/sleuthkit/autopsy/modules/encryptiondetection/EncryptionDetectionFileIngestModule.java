@@ -18,6 +18,10 @@
  */
 package org.sleuthkit.autopsy.modules.encryptiondetection;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import com.healthmarketscience.jackcess.crypt.CryptCodecProvider;
 import com.healthmarketscience.jackcess.Database;
 import com.healthmarketscience.jackcess.DatabaseBuilder;
@@ -41,7 +45,6 @@ import org.openide.util.NbBundle.Messages;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
-import org.sleuthkit.autopsy.ingest.FileIngestModuleAdapter;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
 import org.sleuthkit.autopsy.ingest.IngestModule;
@@ -54,7 +57,6 @@ import org.sleuthkit.datamodel.BlackboardAttribute;
 import org.sleuthkit.datamodel.ReadContentInputStream;
 import org.sleuthkit.datamodel.ReadContentInputStream.ReadContentInputStreamException;
 import org.sleuthkit.datamodel.Score;
-import org.sleuthkit.datamodel.TskCoreException;
 import org.sleuthkit.datamodel.TskData;
 import org.xml.sax.ContentHandler;
 import org.xml.sax.SAXException;
@@ -63,7 +65,7 @@ import org.xml.sax.helpers.DefaultHandler;
 /**
  * File ingest module to detect encryption and password protection.
  */
-final class EncryptionDetectionFileIngestModule extends FileIngestModuleAdapter {
+final class EncryptionDetectionFileIngestModule implements AnalyzingFileIngestModule {
 
     private static final int FILE_SIZE_MODULUS = 512;
     
@@ -125,7 +127,8 @@ final class EncryptionDetectionFileIngestModule extends FileIngestModuleAdapter 
         "EncryptionDetectionFileIngestModule.artifactComment.suspected=Suspected encryption due to high entropy (%f)."
     })
     @Override
-    public IngestModule.ProcessResult process(AbstractFile file) {
+    public IngestModule.ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
 
         try {
             /*
@@ -156,12 +159,12 @@ final class EncryptionDetectionFileIngestModule extends FileIngestModuleAdapter 
                 /*
                  * Qualify the MIME type.
                  */
-                String mimeType = fileTypeDetector.getMIMEType(file);
+                String mimeType = fileTypeDetector.getMIMEType(view, findings);
                 if (mimeType.equals("application/octet-stream") && isFileEncryptionSuspected(file)) {
-                    return flagFile(file, BlackboardArtifact.Type.TSK_ENCRYPTION_SUSPECTED, Score.SCORE_LIKELY_NOTABLE,
+                    return flagFile(file, findings, BlackboardArtifact.Type.TSK_ENCRYPTION_SUSPECTED, Score.SCORE_LIKELY_NOTABLE,
                             String.format(Bundle.EncryptionDetectionFileIngestModule_artifactComment_suspected(), calculatedEntropy));
                 } else if (isFilePasswordProtected(file)) {
-                    return flagFile(file, BlackboardArtifact.Type.TSK_ENCRYPTION_DETECTED, Score.SCORE_NOTABLE, 
+                    return flagFile(file, findings, BlackboardArtifact.Type.TSK_ENCRYPTION_DETECTED, Score.SCORE_NOTABLE, 
                     EncryptionDetectionModuleFactory.PASSWORD_PROTECT_MESSAGE);
                 }
             }
@@ -199,47 +202,31 @@ final class EncryptionDetectionFileIngestModule extends FileIngestModuleAdapter 
      * @return 'OK' if the file was processed successfully, or 'ERROR' if there
      *         was a problem.
      */
-    private IngestModule.ProcessResult flagFile(AbstractFile file, BlackboardArtifact.Type artifactType, Score score, String comment) {
-        try {
-            if (context.fileIngestIsCancelled()) {
-                return IngestModule.ProcessResult.OK;
-            }
-
-            BlackboardArtifact artifact = file.newAnalysisResult(artifactType, score, null, null, comment, 
-                    Arrays.asList(new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT,
-                    EncryptionDetectionModuleFactory.getModuleName(), comment)))
-                    .getAnalysisResult();
-
-            try {
-                /*
-                 * post the artifact which will index the artifact for keyword
-                 * search, and fire an event to notify UI of this new artifact
-                 */
-                blackboard.postArtifact(artifact, EncryptionDetectionModuleFactory.getModuleName(), context.getJobId());
-            } catch (Blackboard.BlackboardException ex) {
-                logger.log(Level.SEVERE, "Unable to index blackboard artifact " + artifact.getArtifactID(), ex); //NON-NLS
-            }
-
-            /*
-             * Make an ingest inbox message.
-             */
-            StringBuilder detailsSb = new StringBuilder();
-            detailsSb.append("File: ").append(file.getParentPath()).append(file.getName());
-            if (artifactType.equals(BlackboardArtifact.ARTIFACT_TYPE.TSK_ENCRYPTION_SUSPECTED)) {
-                detailsSb.append("<br/>\nEntropy: ").append(calculatedEntropy);
-            }
-
-            services.postMessage(IngestMessage.createDataMessage(EncryptionDetectionModuleFactory.getModuleName(),
-                    artifactType.getDisplayName() + " Match: " + file.getName(),
-                    detailsSb.toString(),
-                    file.getName(),
-                    artifact));
-
+    private IngestModule.ProcessResult flagFile(AbstractFile file, FileFindings findings, BlackboardArtifact.Type artifactType, Score score, String comment) {
+        if (context.fileIngestIsCancelled()) {
             return IngestModule.ProcessResult.OK;
-        } catch (TskCoreException ex) {
-            logger.log(Level.SEVERE, String.format("Failed to create blackboard artifact for '%s'.", file.getParentPath() + file.getName()), ex); //NON-NLS
-            return IngestModule.ProcessResult.ERROR;
         }
+
+        String fileName = file.getName();
+        StringBuilder detailsSb = new StringBuilder();
+        detailsSb.append("File: ").append(file.getParentPath()).append(fileName);
+        if (artifactType.equals(BlackboardArtifact.Type.TSK_ENCRYPTION_SUSPECTED)) {
+            detailsSb.append("<br/>\nEntropy: ").append(calculatedEntropy);
+        }
+        String details = detailsSb.toString();
+
+        findings.addAnalysisResult(AnalysisResultDraft.builder(artifactType, score,
+                EncryptionDetectionModuleFactory.getModuleName(), context.getJobId())
+                .justification(comment)
+                .attributes(Arrays.asList(new BlackboardAttribute(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_COMMENT,
+                        EncryptionDetectionModuleFactory.getModuleName(), comment)))
+                .onSaved(artifact -> services.postMessage(IngestMessage.createDataMessage(EncryptionDetectionModuleFactory.getModuleName(),
+                        artifactType.getDisplayName() + " Match: " + fileName,
+                        details,
+                        fileName,
+                        artifact)))
+                .build());
+        return IngestModule.ProcessResult.OK;
     }
 
     /**

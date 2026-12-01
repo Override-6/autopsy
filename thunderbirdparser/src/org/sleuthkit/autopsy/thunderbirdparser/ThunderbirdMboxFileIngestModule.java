@@ -18,6 +18,10 @@
  */
 package org.sleuthkit.autopsy.thunderbirdparser;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -44,7 +48,6 @@ import org.sleuthkit.autopsy.casemodule.services.FileManager;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.coreutils.MessageNotifyUtil;
 import org.sleuthkit.autopsy.datamodel.ContentUtils;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
 import org.sleuthkit.autopsy.ingest.IngestModule.ProcessResult;
@@ -76,7 +79,7 @@ import org.sleuthkit.datamodel.blackboardutils.attributes.MessageAttachments.Fil
  * signature. Understands Thunderbird folder layout to provide additional
  * structure and metadata.
  */
-public final class ThunderbirdMboxFileIngestModule implements FileIngestModule {
+public final class ThunderbirdMboxFileIngestModule implements AnalyzingFileIngestModule {
 
     private static final Logger logger = Logger.getLogger(ThunderbirdMboxFileIngestModule.class.getName());
     private final IngestServices services = IngestServices.getInstance();
@@ -119,7 +122,8 @@ public final class ThunderbirdMboxFileIngestModule implements FileIngestModule {
     }
 
     @Override
-    public ProcessResult process(AbstractFile abstractFile) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile abstractFile = view.getContent();
 
         blackboard = currentCase.getSleuthkitCase().getBlackboard();
 
@@ -147,7 +151,7 @@ public final class ThunderbirdMboxFileIngestModule implements FileIngestModule {
             if (abstractFile.getSize() > 64) {
                 int byteRead = abstractFile.read(t, 0, 64);
                 if (byteRead > 0) {
-                    isMbox = MboxParser.isValidMimeTypeMbox(t, abstractFile);
+                    isMbox = MboxParser.isValidMimeTypeMbox(t, view, findings);
                     isEMLFile = EMLParser.isEMLFile(abstractFile, t);
                 }
             }
@@ -181,7 +185,7 @@ public final class ThunderbirdMboxFileIngestModule implements FileIngestModule {
         }
 
         if (isPstFile) {
-            return processPst(abstractFile);
+            return processPst(abstractFile, findings);
         }
 
         if (isVcardFile) {
@@ -199,7 +203,7 @@ public final class ThunderbirdMboxFileIngestModule implements FileIngestModule {
      * @return
      */
     @Messages({"ThunderbirdMboxFileIngestModule.processPst.indexError.message=Failed to index encryption detected artifact for keyword search."})
-    private ProcessResult processPst(AbstractFile abstractFile) {
+    private ProcessResult processPst(AbstractFile abstractFile, FileFindings findings) {
         String fileName;
         try {
             fileName = getTempPath() + File.separator + abstractFile.getName()
@@ -253,29 +257,14 @@ public final class ThunderbirdMboxFileIngestModule implements FileIngestModule {
 
                 case ENCRYPT:
                     // encrypted pst: Add encrypted file artifact
-                    try {
-
-                    String encryptionFileLevel = NbBundle.getMessage(this.getClass(), 
-                                        "ThunderbirdMboxFileIngestModule.encryptionFileLevel");
-                    BlackboardArtifact artifact = abstractFile.newAnalysisResult(
-                            BlackboardArtifact.Type.TSK_ENCRYPTION_DETECTED, 
-                            Score.SCORE_NOTABLE, null, null, encryptionFileLevel, Arrays.asList(
-                                new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_NAME, 
-                                        EmailParserModuleFactory.getModuleName(), 
-                                        encryptionFileLevel)
-                            ))
-                            .getAnalysisResult();
-
-                    try {
-                        // index the artifact for keyword search
-                        blackboard.postArtifact(artifact, EmailParserModuleFactory.getModuleName(), context.getJobId());
-                    } catch (Blackboard.BlackboardException ex) {
-                        MessageNotifyUtil.Notify.error(Bundle.ThunderbirdMboxFileIngestModule_processPst_indexError_message(), artifact.getDisplayName());
-                        logger.log(Level.SEVERE, "Unable to index blackboard artifact " + artifact.getArtifactID(), ex); //NON-NLS
-                    }
-                } catch (TskCoreException ex) {
-                    logger.log(Level.INFO, "Failed to add encryption attribute to file: {0}", abstractFile.getName()); //NON-NLS
-                }
+                    String encryptionFileLevel = NbBundle.getMessage(this.getClass(),
+                            "ThunderbirdMboxFileIngestModule.encryptionFileLevel");
+                    findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_ENCRYPTION_DETECTED,
+                            Score.SCORE_NOTABLE, EmailParserModuleFactory.getModuleName(), context.getJobId())
+                            .justification(encryptionFileLevel)
+                            .attributes(Arrays.asList(new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_NAME,
+                                    EmailParserModuleFactory.getModuleName(), encryptionFileLevel)))
+                            .build());
                 break;
                 default:
                     // parsing error: log message

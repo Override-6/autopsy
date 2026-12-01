@@ -97,6 +97,8 @@ final class IngestJobExecutor {
      */
     private final ConcurrentHashMap<Long, String> filesInProgress = new ConcurrentHashMap<>();
     private final AtomicBoolean fileProgressBarUpdatePending = new AtomicBoolean(false);
+    private final FileResultsWriter fileResultsWriter
+            = new FileResultsWriter(batch -> FileIngestPipeline.saveFindings(this, batch), "IM-file-results-writer"); //NON-NLS
     @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
     private ProgressHandle fileIngestProgressBar;
     @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
@@ -539,7 +541,7 @@ final class IngestJobExecutor {
                 // advanced to the next tier, ignore it.
                 return;
             }
-            if (taskScheduler.currentTasksAreCompleted(getIngestJobId())) {
+            if (allTasksAreCompletedAndSaved()) {
                 do {
                     shutDownCurrentTier();
                     moduleTierIndex++;
@@ -549,9 +551,31 @@ final class IngestJobExecutor {
                         shutDown();
                         break;
                     }
-                } while (taskScheduler.currentTasksAreCompleted(getIngestJobId())); // Loop again immediately in case the new tier is empty
+                } while (allTasksAreCompletedAndSaved()); // Loop again immediately in case the new tier is empty
             }
         }
+    }
+
+    /**
+     * Determines whether the current tasks are done, including the saving of
+     * what the file tasks found. Posting saved results can add data artifact
+     * and analysis result tasks, and results posted while pipelines are
+     * shutting down are not analyzed, so saving has to finish before a tier
+     * does.
+     */
+    private boolean allTasksAreCompletedAndSaved() {
+        if (!taskScheduler.currentTasksAreCompleted(getIngestJobId())) {
+            return false;
+        }
+        fileResultsWriter.flush();
+        return taskScheduler.currentTasksAreCompleted(getIngestJobId());
+    }
+
+    /**
+     * @return The object that saves what the file ingest pipelines find.
+     */
+    FileResultsWriter getFileResultsWriter() {
+        return fileResultsWriter;
     }
 
     /**

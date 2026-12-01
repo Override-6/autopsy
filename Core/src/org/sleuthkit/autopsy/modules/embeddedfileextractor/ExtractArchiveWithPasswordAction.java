@@ -18,6 +18,7 @@
  */
 package org.sleuthkit.autopsy.modules.embeddedfileextractor;
 
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
 import java.awt.event.ActionEvent;
 import java.nio.file.Paths;
 import java.util.concurrent.ConcurrentHashMap;
@@ -126,7 +127,8 @@ public class ExtractArchiveWithPasswordAction extends AbstractAction {
                 }
                 try {
                     SevenZipExtractor extractor = new SevenZipExtractor(null, fileTypeDetector, moduleDirRelative, moduleDirAbsolute, new FileTaskExecutor(null));
-                    done = extractor.unpack(archive, new ConcurrentHashMap<>(), password);
+                    done = AnalyzingFileIngestModule.analyzeAndSave(archive,
+                            (view, findings) -> extractor.unpack(archive, new ConcurrentHashMap<>(), password, findings));
                 } catch (SevenZipNativeInitializationException ex) {
                     IngestServices.getInstance().postMessage(IngestMessage.createWarningMessage(EmbeddedFileExtractorModuleFactory.getModuleName(), "Unable to extract file with password", password));
                     logger.log(Level.INFO, "Unable to extract file with password", ex);

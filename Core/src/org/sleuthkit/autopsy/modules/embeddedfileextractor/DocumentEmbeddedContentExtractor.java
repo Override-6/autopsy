@@ -18,6 +18,8 @@
  */
 package org.sleuthkit.autopsy.modules.embeddedfileextractor;
 
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -140,13 +142,15 @@ class DocumentEmbeddedContentExtractor {
      * This method returns true if the file format is currently supported. Else
      * it returns false. Performs only Apache Tika based detection.
      *
-     * @param abstractFile The AbstractFile whose mimetype is to be determined.
+     * @param view     The file whose MIME type is to be determined.
+     * @param findings Where to report a newly detected type.
      *
      * @return This method returns true if the file format is currently
      *         supported. Else it returns false.
      */
-    boolean isContentExtractionSupported(AbstractFile abstractFile) {
-        String abstractFileMimeType = fileTypeDetector.getMIMEType(abstractFile);
+    boolean isContentExtractionSupported(FileView view, FileFindings findings) {
+        AbstractFile abstractFile = view.getContent();
+        String abstractFileMimeType = fileTypeDetector.getMIMEType(view, findings);
         for (SupportedExtractionFormats s : SupportedExtractionFormats.values()) {
             if (checkForIngestCancellation(abstractFile)) {
                 break;

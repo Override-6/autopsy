@@ -18,15 +18,16 @@
  */
 package org.sleuthkit.autopsy.modules.filetypeid;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.logging.Level;
 import org.openide.util.NbBundle;
-import org.sleuthkit.autopsy.casemodule.Case;
-import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
-import org.sleuthkit.autopsy.ingest.FileIngestModule;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestMessage;
 import org.sleuthkit.autopsy.ingest.IngestModule.ProcessResult;
@@ -34,7 +35,6 @@ import org.sleuthkit.autopsy.ingest.IngestModuleReferenceCounter;
 import org.sleuthkit.autopsy.ingest.IngestServices;
 import org.sleuthkit.autopsy.modules.filetypeid.CustomFileTypesManager.CustomFileTypesException;
 import org.sleuthkit.datamodel.AbstractFile;
-import org.sleuthkit.datamodel.Blackboard;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.BlackboardAttribute;
 import static org.sleuthkit.datamodel.BlackboardAttribute.ATTRIBUTE_TYPE.TSK_CATEGORY;
@@ -47,7 +47,7 @@ import org.sleuthkit.datamodel.TskCoreException;
  * to the blackboard.
  */
 @NbBundle.Messages({"CannotRunFileTypeDetection=Unable to run file type detection."})
-public class FileTypeIdIngestModule implements FileIngestModule {
+public class FileTypeIdIngestModule implements AnalyzingFileIngestModule {
     
     private static final Logger logger = Logger.getLogger(FileTypeIdIngestModule.class.getName());
     private static final HashMap<Long, IngestJobTotals> totalsForIngestJobs = new HashMap<>();
@@ -94,7 +94,8 @@ public class FileTypeIdIngestModule implements FileIngestModule {
     }
 
     @Override
-    public ProcessResult process(AbstractFile file) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
         /**
          * Attempt to detect the file type. Do it within an exception firewall,
          * so that any issues with reading file content or complaints from tika
@@ -102,11 +103,10 @@ public class FileTypeIdIngestModule implements FileIngestModule {
          */
         try {
             long startTime = System.currentTimeMillis();
-            String mimeType = fileTypeDetector.getMIMEType(file);
-            file.setMIMEType(mimeType);
+            findings.setMIMEType(fileTypeDetector.getMIMEType(view, findings));
             FileType fileType = detectUserDefinedFileType(file);
             if (fileType != null && fileType.shouldCreateInterestingFileHit()) {
-                createInterestingFileHit(file, fileType);
+                createInterestingFileHit(fileType, findings);
             }
             addToTotals(jobId, (System.currentTimeMillis() - startTime));
             return ProcessResult.OK;
@@ -174,12 +174,12 @@ public class FileTypeIdIngestModule implements FileIngestModule {
     }
 
     /**
-     * Create an Interesting File hit using the specified file type rule.
+     * Report an Interesting File hit using the specified file type rule.
      *
-     * @param file     The file from which to generate an artifact.
      * @param fileType The file type rule for categorizing the hit.
+     * @param findings The findings of the file.
      */
-    private void createInterestingFileHit(AbstractFile file, FileType fileType) {
+    private void createInterestingFileHit(FileType fileType, FileFindings findings) {
 
         List<BlackboardAttribute> attributes = Arrays.asList(
                 new BlackboardAttribute(
@@ -188,34 +188,12 @@ public class FileTypeIdIngestModule implements FileIngestModule {
                 new BlackboardAttribute(
                         TSK_CATEGORY, FileTypeIdModuleFactory.getModuleName(),
                         fileType.getMimeType()));
-        try {
-            Case currentCase = Case.getCurrentCaseThrows();
-
-            Blackboard tskBlackboard = currentCase.getSleuthkitCase().getBlackboard();
-            // Create artifact if it doesn't already exist.
-            if (!tskBlackboard.artifactExists(file, BlackboardArtifact.Type.TSK_INTERESTING_ITEM, attributes)) {
-                BlackboardArtifact artifact = file.newAnalysisResult(
-                        BlackboardArtifact.Type.TSK_INTERESTING_ITEM, Score.SCORE_LIKELY_NOTABLE, 
-                        null, fileType.getInterestingFilesSetName(), null, 
-                        attributes)
-                        .getAnalysisResult();
-                try {
-                    /*
-                     * post the artifact which will index the artifact for
-                     * keyword search, and fire an event to notify UI of this
-                     * new artifact
-                     */
-                    tskBlackboard.postArtifact(artifact, FileTypeIdModuleFactory.getModuleName(), jobId);
-                } catch (Blackboard.BlackboardException ex) {
-                    logger.log(Level.SEVERE, String.format("Unable to index TSK_INTERESTING_ITEM blackboard artifact %d (file obj_id=%d)", artifact.getArtifactID(), file.getId()), ex); //NON-NLS
-                }
-            }
-
-        } catch (TskCoreException ex) {
-            logger.log(Level.SEVERE, String.format("Unable to create TSK_INTERESTING_ITEM artifact for file (obj_id=%d)", file.getId()), ex); //NON-NLS
-        } catch (NoCurrentCaseException ex) {
-            logger.log(Level.SEVERE, "Exception while getting open case.", ex); //NON-NLS
-        }
+        findings.addAnalysisResult(AnalysisResultDraft.builder(BlackboardArtifact.Type.TSK_INTERESTING_ITEM,
+                Score.SCORE_LIKELY_NOTABLE, FileTypeIdModuleFactory.getModuleName(), jobId)
+                .configuration(fileType.getInterestingFilesSetName())
+                .attributes(attributes)
+                .unlessExists(attributes)
+                .build());
     }
 
     @Override

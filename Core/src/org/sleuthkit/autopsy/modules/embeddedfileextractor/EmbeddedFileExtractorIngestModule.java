@@ -18,6 +18,9 @@
  */
 package org.sleuthkit.autopsy.modules.embeddedfileextractor;
 
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.nio.file.Paths;
 import java.util.HashMap;
@@ -36,7 +39,6 @@ import net.sf.sevenzipjbinding.SevenZipNativeInitializationException;
 import org.sleuthkit.autopsy.apputils.ApplicationLoggers;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import java.util.logging.Logger;
-import org.sleuthkit.autopsy.ingest.FileIngestModuleAdapter;
 import org.sleuthkit.autopsy.ingest.IngestModuleReferenceCounter;
 import org.sleuthkit.autopsy.modules.embeddedfileextractor.SevenZipExtractor.Archive;
 import org.sleuthkit.autopsy.threadutils.TaskRetryUtil;
@@ -52,7 +54,7 @@ import org.sleuthkit.autopsy.threadutils.TaskRetryUtil;
     "EmbeddedFileExtractorIngestModule.NoOpenCase.errMsg=No open case available.",
     "EmbeddedFileExtractorIngestModule.UnableToGetMSOfficeExtractor.errMsg=Unable to get MSOfficeEmbeddedContentExtractor."
 })
-public final class EmbeddedFileExtractorIngestModule extends FileIngestModuleAdapter {
+public final class EmbeddedFileExtractorIngestModule implements AnalyzingFileIngestModule {
 
     private static final String TASK_RETRY_STATS_LOG_NAME = "task_retry_stats";
     private static final Logger taskStatsLogger = ApplicationLoggers.getLogger(TASK_RETRY_STATS_LOG_NAME);
@@ -168,7 +170,8 @@ public final class EmbeddedFileExtractorIngestModule extends FileIngestModuleAda
     }
 
     @Override
-    public ProcessResult process(AbstractFile abstractFile) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile abstractFile = view.getContent();
         /*
          * Skip unallocated space files.
          */
@@ -195,9 +198,9 @@ public final class EmbeddedFileExtractorIngestModule extends FileIngestModuleAda
          * Attempt embedded file extraction for the file if it is a supported
          * type/format.
          */
-        if (archiveExtractor.isSevenZipExtractionSupported(abstractFile)) {
-            archiveExtractor.unpack(abstractFile, mapOfDepthTrees.get(jobId));
-        } else if (documentExtractor.isContentExtractionSupported(abstractFile)) {
+        if (archiveExtractor.isSevenZipExtractionSupported(view, findings)) {
+            archiveExtractor.unpack(abstractFile, mapOfDepthTrees.get(jobId), findings);
+        } else if (documentExtractor.isContentExtractionSupported(view, findings)) {
             documentExtractor.extractEmbeddedContent(abstractFile);
         }
         return ProcessResult.OK;

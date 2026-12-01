@@ -18,6 +18,10 @@
  */
 package org.sleuthkit.autopsy.modules.yara;
 
+import org.sleuthkit.autopsy.ingest.AnalysisResultDraft;
+import org.sleuthkit.autopsy.ingest.AnalyzingFileIngestModule;
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -34,15 +38,12 @@ import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.coreutils.PlatformUtil;
 import org.sleuthkit.autopsy.datamodel.ContentUtils;
-import org.sleuthkit.autopsy.ingest.FileIngestModuleAdapter;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.autopsy.ingest.IngestModule;
 import org.sleuthkit.autopsy.ingest.IngestModuleReferenceCounter;
 import org.sleuthkit.autopsy.yara.YaraWrapperException;
 import org.sleuthkit.datamodel.AbstractFile;
 import org.sleuthkit.datamodel.Blackboard;
-import org.sleuthkit.datamodel.Blackboard.BlackboardException;
-import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.TskCoreException;
 import org.sleuthkit.datamodel.TskData;
 
@@ -50,7 +51,7 @@ import org.sleuthkit.datamodel.TskData;
  * An ingest module that runs the yara against the given files.
  *
  */
-public class YaraIngestModule extends FileIngestModuleAdapter {
+public class YaraIngestModule implements AnalyzingFileIngestModule {
 
     // 15MB
     private static final int FILE_SIZE_THRESHOLD_MB = 100;
@@ -118,7 +119,8 @@ public class YaraIngestModule extends FileIngestModuleAdapter {
     }
 
     @Override
-    public ProcessResult process(AbstractFile file) {
+    public ProcessResult analyze(FileView view, FileFindings findings) {
+        AbstractFile file = view.getContent();
 
         if(!settings.hasSelectedRuleSets()) {
             return ProcessResult.OK;
@@ -139,7 +141,7 @@ public class YaraIngestModule extends FileIngestModuleAdapter {
         }
 
         try {
-            List<BlackboardArtifact> artifacts = new ArrayList<>();
+            List<AnalysisResultDraft> hits = new ArrayList<>();
             File ruleSetsDir = Paths.get(getTempDirectory(jobId).toString(), RULESET_DIR).toFile();
             
             // If the file size is less than FILE_SIZE_THRESHOLD_BYTE read the file
@@ -149,20 +151,17 @@ public class YaraIngestModule extends FileIngestModuleAdapter {
                 
                 int dataRead = file.read(fileBuffer, 0, file.getSize());
                 if(dataRead != 0) {
-                    artifacts.addAll( YaraIngestHelper.scanFileForMatches(file, ruleSetsDir, fileBuffer, dataRead, YARA_SCAN_TIMEOUT_SEC));
+                    hits.addAll(YaraIngestHelper.scanFileForMatches(file, ruleSetsDir, fileBuffer, dataRead, YARA_SCAN_TIMEOUT_SEC, context.getJobId()));
                 } 
             } else {
                 File tempCopy = createLocalCopy(file);
-                artifacts.addAll( YaraIngestHelper.scanFileForMatches(file, ruleSetsDir, tempCopy, YARA_SCAN_TIMEOUT_SEC));
+                hits.addAll(YaraIngestHelper.scanFileForMatches(file, ruleSetsDir, tempCopy, YARA_SCAN_TIMEOUT_SEC, context.getJobId()));
                 tempCopy.delete();
             }
             
-            if(!artifacts.isEmpty()) {
-                Blackboard blackboard = Case.getCurrentCaseThrows().getSleuthkitCase().getBlackboard();
-                blackboard.postArtifacts(artifacts, YaraIngestModuleFactory.getModuleName(), context.getJobId());
-            }
+            hits.forEach(findings::addAnalysisResult);
             
-        } catch (BlackboardException | NoCurrentCaseException | IngestModuleException | TskCoreException | YaraWrapperException ex) {
+        } catch (IngestModuleException | TskCoreException | YaraWrapperException ex) {
             logger.log(Level.SEVERE, String.format("YARA ingest module failed to process file id %d", file.getId()), ex);
             return ProcessResult.ERROR;
         } catch(IOException ex) {

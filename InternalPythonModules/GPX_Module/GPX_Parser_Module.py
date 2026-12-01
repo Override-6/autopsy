@@ -44,7 +44,8 @@ from org.sleuthkit.datamodel.blackboardutils.attributes.GeoTrackPoints import Tr
 from org.sleuthkit.autopsy.datamodel import ContentUtils
 from org.sleuthkit.autopsy.ingest import IngestModule
 from org.sleuthkit.autopsy.ingest.IngestModule import IngestModuleException
-from org.sleuthkit.autopsy.ingest import FileIngestModule
+from org.sleuthkit.autopsy.ingest import AnalyzingFileIngestModule
+from org.sleuthkit.autopsy.ingest import DataArtifactDraft
 from org.sleuthkit.autopsy.ingest import IngestModuleFactoryAdapter
 from org.sleuthkit.autopsy.ingest import IngestMessage
 from org.sleuthkit.autopsy.ingest import IngestServices
@@ -87,7 +88,7 @@ class GPXParserFileIngestModuleFactory(IngestModuleFactoryAdapter):
 
 
 # File level ingest module.
-class GPXParserFileIngestModule(FileIngestModule):
+class GPXParserFileIngestModule(AnalyzingFileIngestModule):
 
     logger = Logger.getLogger(
         GPXParserFileIngestModuleFactory.moduleName)
@@ -124,7 +125,8 @@ class GPXParserFileIngestModule(FileIngestModule):
         self.fileCount = 0
 
     # Where the file analysis is done.
-    def process(self, file):
+    def analyze(self, view, findings):
+        file = view.getContent()
         if not file.getName().lower().endswith(".gpx"):
             return IngestModule.ProcessResult.OK
 
@@ -211,13 +213,10 @@ class GPXParserFileIngestModule(FileIngestModule):
                     attributes.add(BlackboardAttribute(
                         BlackboardAttribute.ATTRIBUTE_TYPE.TSK_PROG_NAME.getTypeID(), self.moduleName, "GPXParser"))
 
-                    art = file.newDataArtifact(BlackboardArtifact.Type(BlackboardArtifact.ARTIFACT_TYPE.TSK_GPS_BOOKMARK), attributes)
+                    findings.addDataArtifact(DataArtifactDraft.builder(
+                        BlackboardArtifact.Type(BlackboardArtifact.ARTIFACT_TYPE.TSK_GPS_BOOKMARK),
+                        self.moduleName, self.context.getJobId()).attributes(attributes).build())
 
-                    self.blackboard.postArtifact(art, self.moduleName, self.context.getJobId())
-
-                except Blackboard.BlackboardException as e:
-                    self.log(Level.SEVERE, "Error posting GPS bookmark artifact for " +
-                             file.getUniquePath() + " (objID = " + str(file.getId()) + "):" + e.getMessage())
                 except TskCoreException as e:
                     self.log(Level.SEVERE, "Error creating GPS bookmark artifact for " +
                              file.getUniquePath() + " (objID = " + str(file.getId()) + "):" + e.getMessage())

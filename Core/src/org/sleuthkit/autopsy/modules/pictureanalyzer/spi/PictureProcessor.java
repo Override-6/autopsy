@@ -18,6 +18,8 @@
  */
 package org.sleuthkit.autopsy.modules.pictureanalyzer.spi;
 
+import org.sleuthkit.autopsy.ingest.FileFindings;
+import org.sleuthkit.autopsy.ingest.FileView;
 import java.util.Set;
 import org.sleuthkit.autopsy.ingest.IngestJobContext;
 import org.sleuthkit.datamodel.AbstractFile;
@@ -36,6 +38,19 @@ public interface PictureProcessor {
      * @param file The image file to process
      */
     void process(IngestJobContext context, AbstractFile file);
+
+    /**
+     * Processes a picture for an analyzing ingest module, reporting artifacts
+     * to the findings of the file. A processor that creates artifacts should
+     * override this; the default calls process().
+     *
+     * @param context  The ingest job context.
+     * @param file     The file, read only.
+     * @param findings Where to report what was found.
+     */
+    default void analyze(IngestJobContext context, FileView file, FileFindings findings) {
+        process(context, file.getContent());
+    }
 
     /**
      * Indicates the MIME types this processor supports.
