@@ -48,7 +48,7 @@ import org.sleuthkit.datamodel.TskData;
 public class FileTypeDetector {
 
     private static final Logger logger = Logger.getLogger(FileTypeDetector.class.getName());
-    private static final Tika tika = new Tika();
+    private static final Tika tika = MemoizingTika.create();
     private static final int SLACK_FILE_THRESHOLD = 4096;
     private final List<FileType> userDefinedFileTypes;
     private final List<FileType> autopsyDefinedFileTypes;
