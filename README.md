@@ -77,6 +77,12 @@ ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
 - Less waiting in the central repository and on settings lookups, and the
   archive extractor no longer searches the whole data source for the files it
   already extracted.
+- The registry analysis of Recent Activity starts all of its RegRipper runs
+  together, at a slightly higher priority.
+- Opening a case waits less for the Solr server, and does not open Image
+  Gallery's database without the desktop application.
+- The file type detector asks Tika about a file's byte patterns once, not twice
+  (same types, less processor time).
 
 **Module interface**
 - File ingest modules can report their findings instead of writing them
@@ -109,28 +115,26 @@ How these problems were found, with measurements:
 
 One headless run each (new case, add image, ingest with the default modules) on
 one machine (Intel i7-13700H, 32 GB RAM, Windows 11) with one 27.4 GB NTFS disk
-image in E01 format. Treat the figures as an indication rather than a benchmark
-suite.
+image in E01 format. Upstream is Autopsy 4.23.1 as released. Treat the figures as
+an indication rather than a benchmark suite.
 
-| Complete run | Time | Compared with 4.23.1 |
-|---|---|---|
-| Autopsy 4.23.1 (2 file ingest threads by default) | 63 min 45 s | |
-| This fork, first optimization stage | 31 min 32 s | 2.0 times faster |
-| This fork, current | **4 min 9 s** | **15 times faster** |
+![Upstream Autopsy 4.23.1 and this fork on the same image](docs/images/benchmark.png)
 
-| Step | 4.23.1 | Current |
-|---|---|---|
-| Adding the image, with source type detection | 5 min 21 s | 51 s |
-| Ingest | 56 min 41 s | 2 min 33 s |
+| Step | Upstream 4.23.1 | This fork | Speed-up |
+|---|---|---|---|
+| Startup, case creation and exit | 1:41 | 0:39 | 2.6 times |
+| Source type detection and adding the image | 5:21 | 0:50 | 6.4 times |
+| Starting ingest | 0:02 | 0:07 | slower |
+| Ingest | 56:41 | 2:33 | 22 times |
+| **Total, without reports** | **63:45** | **4:09** | **15 times** |
 
-The step times are from the last run (sections 12 to 15 of the notes). Another run
-of the earlier code, under worse conditions, took 6 min 34 s.
-
-The current run found the same numbers of files, hashes, typed, extracted and
-carved files and central repository entries as 4.23.1, and the same type for
-every file. The remaining differences between the two case databases, mostly
-from bugs fixed here, are listed with step times and test conditions in
-[docs/performance-fork.md](docs/performance-fork.md#7-a-complete-run).
+Both found the same numbers of files, hashes, typed, extracted and carved files
+and central repository entries, and the same type for every file. The remaining
+differences between the two case databases, mostly from bugs fixed here, are
+listed in [docs/performance-fork.md](docs/performance-fork.md#7-a-complete-run).
+There is one run per version, so the run-to-run variation is not known, and the
+fork was measured with a build that has the changed classes placed in the
+release, not a clean build.
 
 ## Status
 

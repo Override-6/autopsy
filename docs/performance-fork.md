@@ -143,28 +143,22 @@ The next complete run did not stall. Processing a file twice is not addressed.
 
 One headless run each: new case, add the image, ingest with the default
 modules. The disk image is E01, 27.4 GB, 734,312 files. Times are minutes and
-seconds.
+seconds. Upstream is Autopsy 4.23.1 as released. The figures for this fork are
+those of the run after section 15.
 
-| Step | Autopsy 4.23.1 | First stage of this fork | Current |
-|---|---|---|---|
-| Starting, creating the case, exiting | 1:41 | 0:46 | 0:45 |
-| Detecting the source type, adding the image | 5:21 | 3:36 | 0:48 |
-| Starting ingest | 0:02 | 0:05 | 0:05 |
-| Ingest | 56:41 | 27:05 | 4:09 |
-| **Total** | **63:45** | **31:32** | **5:47** |
+| Step | Upstream 4.23.1 | This fork |
+|---|---|---|
+| Starting, creating the case, exiting | 1:41 | 0:39 |
+| Detecting the source type, adding the image | 5:21 | 0:50 |
+| Starting ingest | 0:02 | 0:07 |
+| Ingest | 56:41 | 2:33 |
+| **Total** | **63:45** | **4:09** |
 
-Within ingest, Recent Activity finished after 26:10, 17:13 and 3:06. The data
-source integrity check, which took about 4:08 in the current run, finished
-last, so it now determines how long ingest takes. Generating the HTML report
-took 2 more seconds in the current run; the others did not generate one.
-
-The first line of the table is calculated as the total minus the other lines,
-and rounding can make lines differ by a second. For the current run, the laptop
-was on mains power and its power plan limited the processor to 99%. An earlier
-run of almost the same code, with a nearly empty battery and some development
-work going on beside it, took 6:34, so expect differences of this size between
-runs. The conditions of the older runs were not recorded. The current build was
-a local one, with the changed classes placed into an existing distribution.
+The first line of the table is calculated as the total minus the other lines.
+The fork's run was on mains power, with a build that has the changed classes
+placed into the release, and no report was generated (one took 2 s in an earlier
+run). There is one run per version, so the run-to-run variation is not known;
+runs of the same code on the same machine differed by a few seconds.
 
 **Results compared with Autopsy 4.23.1.** The numbers of files, MD5 hashes,
 files with a type, extracted files, carved files and Central Repository entries
