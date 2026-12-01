@@ -353,6 +353,10 @@ final class SqliteCentralRepo extends RdbmsCentralRepo {
      */
     @Override
     public CorrelationCase getCaseByUUID(String caseUUID) throws CentralRepoException {
+        CorrelationCase cached = getCachedCase(caseUUID);
+        if (cached != null) {
+            return cached;
+        }
         try {
             acquireSharedLock();
             return super.getCaseByUUID(caseUUID);
@@ -420,6 +424,10 @@ final class SqliteCentralRepo extends RdbmsCentralRepo {
      */
     @Override
     public CorrelationDataSource getDataSource(CorrelationCase correlationCase, Long caseDbDataSourceId) throws CentralRepoException {
+        CorrelationDataSource cached = getCachedDataSource(correlationCase, caseDbDataSourceId);
+        if (cached != null) {
+            return cached;
+        }
         try {
             acquireSharedLock();
             return super.getDataSource(correlationCase, caseDbDataSourceId);
@@ -1204,6 +1212,10 @@ final class SqliteCentralRepo extends RdbmsCentralRepo {
      */
     @Override
     public CorrelationAttributeInstance.Type getCorrelationTypeById(int typeId) throws CentralRepoException {
+        CorrelationAttributeInstance.Type cached = getCachedCorrelationType(typeId);
+        if (cached != null) {
+            return cached;
+        }
         try {
             acquireSharedLock();
             return super.getCorrelationTypeById(typeId);

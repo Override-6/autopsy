@@ -77,6 +77,8 @@ abstract class RdbmsCentralRepo implements CentralRepository {
     protected int bulkArtifactsThreshold;
     private final Map<String, Collection<CorrelationAttributeInstance>> bulkArtifacts;
     private final Object bulkWriteLock = new Object();
+    private static final int MAX_PENDING_BATCHES = 10;
+    private final java.util.concurrent.atomic.AtomicBoolean bulkCommitStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final int CASE_CACHE_TIMEOUT = 5;
     private static final int DATA_SOURCE_CACHE_TIMEOUT = 5;
     private static final int ACCOUNTS_CACHE_TIMEOUT = 5;
@@ -1644,19 +1646,28 @@ abstract class RdbmsCentralRepo implements CentralRepository {
 
         String tableName = CentralRepoDbUtil.correlationTypeToInstanceTableName(eamArtifact.getCorrelationType());
         boolean thresholdReached;
+        boolean wellOverThreshold;
         synchronized (bulkArtifacts) {
             bulkArtifacts.computeIfAbsent(tableName, name -> new ArrayList<>()).add(eamArtifact);
             bulkArtifactsCount++;
             thresholdReached = (bulkArtifactsCount >= bulkArtifactsThreshold);
+            wellOverThreshold = (bulkArtifactsCount >= bulkArtifactsThreshold * MAX_PENDING_BATCHES);
         }
 
         /*
-         * The batch is written outside of the lock that guards adding to it,
-         * so the other ingest threads can keep adding instances while the
-         * batch insert is executed.
+         * One thread writes the batch while the others keep adding to the next
+         * one. The count stays at the threshold until the writer has taken the
+         * batch, which can need a lock, so the others must not all try to
+         * write it. They only wait too if writing falls far behind.
          */
-        if (thresholdReached) {
+        if (wellOverThreshold) {
             commitAttributeInstancesBulk();
+        } else if (thresholdReached && bulkCommitStarted.compareAndSet(false, true)) {
+            try {
+                commitAttributeInstancesBulk();
+            } finally {
+                bulkCommitStarted.set(false);
+            }
         }
     }
 
@@ -1711,8 +1722,11 @@ abstract class RdbmsCentralRepo implements CentralRepository {
     private void writeAttributeInstancesBulk(Map<String, Collection<CorrelationAttributeInstance>> pendingArtifacts) throws CentralRepoException {
         Connection conn = connect();
         PreparedStatement bulkPs = null;
+        boolean committed = false;
 
         try {
+            // Otherwise every row is committed on its own.
+            conn.setAutoCommit(false);
             {
                 for (String tableName : new ArrayList<>(pendingArtifacts.keySet())) {
 
@@ -1783,8 +1797,10 @@ abstract class RdbmsCentralRepo implements CentralRepository {
                     }
 
                     bulkPs.executeBatch();
-                    pendingArtifacts.remove(tableName);
                 }
+                conn.commit();
+                committed = true;
+                pendingArtifacts.clear();
 
                 TimingMetric timingMetric = HealthMonitor.getTimingMetric("Central Repository: Bulk insert");
                 HealthMonitor.submitTimingMetric(timingMetric);
@@ -1797,7 +1813,25 @@ abstract class RdbmsCentralRepo implements CentralRepository {
             throw ex;
         } finally {
             CentralRepoDbUtil.closeStatement(bulkPs);
+            endBulkTransaction(conn, committed);
             CentralRepoDbUtil.closeConnection(conn);
+        }
+    }
+
+    /*
+     * Discards what was not committed and restores the mode the pooled
+     * connection is expected to be in.
+     */
+    private void endBulkTransaction(Connection conn, boolean committed) {
+        try {
+            if (!conn.getAutoCommit()) {
+                if (!committed) {
+                    conn.rollback();
+                }
+                conn.setAutoCommit(true);
+            }
+        } catch (SQLException ex) {
+            logger.log(Level.WARNING, "Error ending the bulk insert transaction", ex); // NON-NLS
         }
     }
 
@@ -3579,6 +3613,24 @@ abstract class RdbmsCentralRepo implements CentralRepository {
         } catch (ExecutionException ex) {
             throw new CentralRepoException("Error getting correlation type", ex);
         }
+    }
+
+    /*
+     * Lookups answered by the caches alone. They need no database access, and
+     * so no database lock; they are made once or more for every file during
+     * ingest. Each returns null if the answer is not cached.
+     */
+    static CorrelationAttributeInstance.Type getCachedCorrelationType(int typeId) {
+        return typeCache.getIfPresent(typeId);
+    }
+
+    static CorrelationCase getCachedCase(String caseUUID) {
+        return caseCacheByUUID.getIfPresent(caseUUID);
+    }
+
+    CorrelationDataSource getCachedDataSource(CorrelationCase correlationCase, Long dataSourceObjectId) {
+        return correlationCase == null ? null
+                : dataSourceCacheByDsObjectId.getIfPresent(getDataSourceByDSObjectIdCacheKey(correlationCase.getID(), dataSourceObjectId));
     }
 
     /**

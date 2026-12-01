@@ -13,5 +13,4 @@ Use `build.ps1` at the repository root; see the top level
     $env:TSK_HOME  = "C:\build\tsk\sleuthkit"
     ant build-zip
 
-With the stock `sleuthkit` jar the fork still builds and runs, without the
-concurrent image reads.
+The fork needs this Sleuth Kit: it uses methods that the stock jar does not have.

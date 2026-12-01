@@ -38,13 +38,12 @@ final class IngestSettingsPanel extends IngestModuleGlobalSettingsPanel {
         int availableProcessors = Runtime.getRuntime().availableProcessors();
         int recommendedFileIngestThreadCount = UserPreferences.getRecommendedNumberOfFileIngestThreads();
         /*
-         * Offer 1 up to the number of available processors (at most 16),
-         * always including the recommended and the currently configured
-         * values.
+         * Offer 1 up to the number of available processors, always including
+         * the recommended and the currently configured values.
          */
         java.util.TreeSet<Integer> choices = new java.util.TreeSet<>();
-        for (int count : new int[]{1, 2, 4, 6, 8, 10, 12, 14, 16}) {
-            if (count <= Math.max(1, Math.min(availableProcessors, 16))) {
+        for (int count : new int[]{1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 64, 96, 128}) {
+            if (count <= Math.max(1, availableProcessors)) {
                 choices.add(count);
             }
         }

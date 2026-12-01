@@ -24,11 +24,13 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -396,32 +398,10 @@ class SevenZipExtractor {
     }
 
     /**
-     * Get the data source object id of the root data source for the specified
-     * archive
-     *
-     * @param file the archive which the root data source id is being found
-     *
-     * @return the data source object id of the root data source
-     *
-     * @throws TskCoreException
-     */
-    private long getRootArchiveId(AbstractFile file) throws TskCoreException {
-        long id = file.getId();
-        Content parentContent = file.getParent();
-        while (parentContent != null) {
-            id = parentContent.getId();
-            parentContent = parentContent.getParent();
-        }
-        return id;
-    }
-
-    /**
      * Queries the case database to get any files already extracted from the
-     * given archive. The archive file path is used to find the files by parent
-     * path.
+     * given archive.
      *
      * @param archiveFile     The archive.
-     * @param archiveFilePath The archive file path.
      *
      * @return A list of the files already extracted from the given archive.
      *
@@ -434,16 +414,29 @@ class SevenZipExtractor {
      *                                   existence of the extracted file
      *                                   directory.
      */
-    private List<AbstractFile> getAlreadyExtractedFiles(AbstractFile archiveFile, String archiveFilePath) throws TskCoreException, InterruptedException, FileTaskExecutor.FileTaskFailedException {
+    private List<AbstractFile> getAlreadyExtractedFiles(AbstractFile archiveFile) throws TskCoreException, InterruptedException, FileTaskExecutor.FileTaskFailedException {
         /*
          * TODO (Jira-7145): Is this logic correct?
          */
         List<AbstractFile> extractedFiles = new ArrayList<>();
         File outputDirectory = new File(moduleDirAbsolute, EmbeddedFileExtractorIngestModule.getUniqueName(archiveFile));
         if (archiveFile.hasChildren() && fileTaskExecutor.exists(outputDirectory)) {
-            Case currentCase = Case.getCurrentCase();
-            FileManager fileManager = currentCase.getServices().getFileManager();
-            extractedFiles.addAll(fileManager.findFilesByParentPath(getRootArchiveId(archiveFile), archiveFilePath));
+            /*
+             * Follow the archive's own descendants. A search by parent path
+             * goes through the file records of the whole data source, which
+             * takes seconds in a large case.
+             */
+            Deque<AbstractFile> parents = new ArrayDeque<>();
+            parents.add(archiveFile);
+            while (!parents.isEmpty()) {
+                AbstractFile parent = parents.remove();
+                for (AbstractFile child : parent.getSleuthkitCase().getChildFiles(parent)) {
+                    extractedFiles.add(child);
+                    if (child.hasChildren()) {
+                        parents.add(child);
+                    }
+                }
+            }
         }
         return extractedFiles;
     }
@@ -609,7 +602,7 @@ class SevenZipExtractor {
             return false;
         }
         try {
-            List<AbstractFile> existingFiles = getAlreadyExtractedFiles(archiveFile, archiveFilePath);
+            List<AbstractFile> existingFiles = getAlreadyExtractedFiles(archiveFile);
             for (AbstractFile file : existingFiles) {
                 statusMap.put(getKeyAbstractFile(file), new ZipFileStatusWrapper(file, ZipFileStatus.EXISTS));
             }

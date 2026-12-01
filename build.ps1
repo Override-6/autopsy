@@ -142,6 +142,9 @@ try {
 
 $distribution = Get-ChildItem (Join-Path $root 'dist') -Directory -Filter 'autopsy-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $distribution) { throw 'No distribution was produced in dist\' }
+# The ingest threads wait on each other in the classic Windows heap.
+& (Join-Path $root 'Tools\build-from-source\set-segment-heap.ps1') -Executable (Join-Path $distribution.FullName 'bin\autopsy64.exe')
+
 $config = Join-Path $distribution.FullName 'etc\autopsy.conf'
 $lines = @(Get-Content $config | Where-Object { $_ -notmatch '^\s*jdkhome=' })
 $lines += "jdkhome=`"$($JdkHome -replace '\\', '/')`""

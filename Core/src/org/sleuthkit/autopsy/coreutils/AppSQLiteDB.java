@@ -39,6 +39,7 @@ import org.sleuthkit.datamodel.DataSource;
 import org.sleuthkit.datamodel.ReadContentInputStream;
 import org.sleuthkit.datamodel.SleuthkitCase;
 import org.sleuthkit.datamodel.TskCoreException;
+import org.sleuthkit.datamodel.TskData;
 
 /**
  * An abstraction around an SQLite app DB found in a data source. This class
@@ -212,7 +213,10 @@ public final class AppSQLiteDB {
         } else {
             whereClause += String.format(" AND LOWER(parent_path) LIKE LOWER('%%%s%%')", parentPath);
         }
-        whereClause += String.format(" AND data_source_obj_id = %s", dataSource.getId());
+        // In SQLite, "+" keeps the planner from using the data source index,
+        // which visits every file of the data source one by one.
+        String dataSourceColumn = skCase.getDatabaseType() == TskData.DbType.SQLITE ? "+data_source_obj_id" : "data_source_obj_id";
+        whereClause += String.format(" AND %s = %s", dataSourceColumn, dataSource.getId());
 
         List<AbstractFile> absFiles = skCase.findAllFilesWhere(whereClause);
         for (AbstractFile absFile : absFiles) {

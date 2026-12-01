@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 /**
@@ -45,6 +46,9 @@ import java.util.logging.Level;
  * Autopsy error handling policy.
  */
 public class ModuleSettings {
+
+    private static final ConcurrentHashMap<String, CachedSettings> settingsCache = new ConcurrentHashMap<>();
+    private static final long FILE_CHECK_INTERVAL_NANOS = 1_000_000_000L;
 
     private final static Logger logger = Logger.getLogger(ModuleSettings.class.getName());
     private final static String MODULE_DIR_PATH = PlatformUtil.getUserConfigDirectory();
@@ -146,19 +150,73 @@ public class ModuleSettings {
      * @return The value of the setting or null if the file cannot be read or
      *         the setting is not found.
      */
-    public static synchronized String getConfigSetting(String moduleName, String settingName) {
+    public static String getConfigSetting(String moduleName, String settingName) {
+        // Some settings are looked up for every file during ingest, so the
+        // file is only read, and the lock only taken, when it has changed.
+        File settingsFile = new File(getSettingsFilePath(moduleName));
+        CachedSettings cached = settingsCache.get(moduleName);
+        if (cached != null && cached.isCurrent(settingsFile)) {
+            return cached.properties.getProperty(settingName);
+        }
+        return readConfigSetting(moduleName, settingName);
+    }
+
+    private static synchronized String readConfigSetting(String moduleName, String settingName) {
         if (!configExists(moduleName)) {
             makeConfigFile(moduleName);
         }
-        
+
         try {
+            File settingsFile = new File(getSettingsFilePath(moduleName));
+            // Taken before reading, so that a later change is noticed.
+            long modified = settingsFile.lastModified();
+            long length = settingsFile.length();
             Properties props = fetchProperties(moduleName);
+            settingsCache.put(moduleName, new CachedSettings(props, modified, length));
             return props.getProperty(settingName);
         } catch (IOException ex) {
             logger.log(Level.SEVERE, String.format("Failed to get %s setting from module settings file at %s)", settingName, getSettingsFilePath(moduleName)), ex); //NON-NLS
             return null;
         }
     }
+
+    /**
+     * The contents of a settings file when it was last read. The properties
+     * must not be modified.
+     */
+    private static final class CachedSettings {
+
+        private final Properties properties;
+        private final long modified;
+        private final long length;
+
+        private volatile long checked = System.nanoTime();
+
+        private CachedSettings(Properties properties, long modified, long length) {
+            this.properties = properties;
+            this.modified = modified;
+            this.length = length;
+        }
+
+        /*
+         * Asking for the date and size of a file is itself too slow to do for
+         * every lookup, so a change made to the file by something other than
+         * this class is noticed within a second. Changes made through this
+         * class apply at once, as they discard the cached copy.
+         */
+        private boolean isCurrent(File file) {
+            long now = System.nanoTime();
+            if (now - checked < FILE_CHECK_INTERVAL_NANOS) {
+                return true;
+            }
+            if (file.lastModified() != modified || file.length() != length) {
+                return false;
+            }
+            checked = now;
+            return true;
+        }
+    }
+
 
     /**
      * Gets the settings (properties) from a module settings file.
@@ -213,6 +271,7 @@ public class ModuleSettings {
             try (FileOutputStream fos = new FileOutputStream(path)) {
                 props.store(fos, "Set settings (batch)"); //NON-NLS
             }
+            settingsCache.remove(moduleName);
         } catch (IOException ex) {
             logger.log(Level.SEVERE, String.format("Error writing to module settings file at %s)", getSettingsFilePath(moduleName)), ex); //NON-NLS
         }
@@ -238,6 +297,7 @@ public class ModuleSettings {
             try (FileOutputStream fos = new FileOutputStream(path)) {
                 props.store(fos, "Set " + settingName); //NON-NLS
             }
+            settingsCache.remove(moduleName);
         } catch (IOException ex) {
             logger.log(Level.SEVERE, String.format("Error writing %s setting to module settings file at %s)", settingName, getSettingsFilePath(moduleName)), ex); //NON-NLS
         }
@@ -258,6 +318,7 @@ public class ModuleSettings {
                 try (FileOutputStream fos = new FileOutputStream(path)) {
                     props.store(fos, "Removed " + settingName); //NON-NLS
                 }
+                settingsCache.remove(moduleName);
             }
         } catch (IOException ex) {
             logger.log(Level.SEVERE, String.format("Error removing %s setting from module settings file at %s)", settingName, getSettingsFilePath(moduleName)), ex); //NON-NLS

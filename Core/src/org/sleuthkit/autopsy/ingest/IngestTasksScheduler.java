@@ -758,16 +758,13 @@ final class IngestTasksScheduler {
             AbstractFile file = null;
             try {
                 file = task.getFile();
-                List<Content> children = file.getChildren();
-                for (Content child : children) {
-                    if (child instanceof AbstractFile) {
-                        AbstractFile childFile = (AbstractFile) child;
-                        FileIngestTask childTask = new FileIngestTask(executor, childFile);
-                        if (childFile.hasChildren()) {
-                            tasksForBatchQueue.add(childTask);
-                        } else if (shouldEnqueueFileTask(childTask)) {
-                            tasksForFileQueue.add(childTask);
-                        }
+                // Not file.getChildren(), which also queries for artifacts.
+                for (AbstractFile childFile : file.getSleuthkitCase().getChildFiles(file)) {
+                    FileIngestTask childTask = new FileIngestTask(executor, childFile);
+                    if (childFile.hasChildren()) {
+                        tasksForBatchQueue.add(childTask);
+                    } else if (shouldEnqueueFileTask(childTask)) {
+                        tasksForFileQueue.add(childTask);
                     }
                 }
             } catch (TskCoreException ex) {

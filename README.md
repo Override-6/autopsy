@@ -51,7 +51,9 @@ Run a complete analysis without a window:
 Progress is printed every 30 seconds, module run times are printed at the end,
 and the exit code is 0 on success. Options are those of Autopsy's command line
 ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
-`--listAllDataSources`, `--listAllIngestProfiles`).
+`--listAllDataSources`, `--listAllIngestProfiles`). `--generateReports` needs a
+report profile, made beforehand in the desktop application's command line
+ingest options.
 
 ## What changed
 
@@ -65,10 +67,26 @@ ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
 - Fewer database queries and repeated parses in several modules (central
   repository, encryption detection, file typing, text extraction, domain
   categorization).
-- More file ingest threads by default.
+- One file ingest thread per processor by default.
+- Readers of the case database no longer wait for writers (SQLite write-ahead
+  logging, for cases on local disks).
+- On Windows, `build.ps1` makes Autopsy use the segment heap: ingest threads
+  waited on each other in the classic one.
+- Choosing the type of a data source no longer builds unused windows.
+- Less waiting in the central repository and on settings lookups, and the
+  archive extractor no longer searches the whole data source for the files it
+  already extracted.
 
-**Sleuth Kit**
-- Several threads can read and decompress the same E01 image at once.
+**Sleuth Kit** (this fork needs it)
+- Several threads can read and decompress the same E01 image at once, and
+  reads go through a block cache.
+- Adding an image to a case uses bulk inserts, a writer thread and larger
+  transactions.
+- Finding a file by name, which Recent Activity does often, uses an index.
+
+How these problems were found, with measurements:
+[docs/performance-fork.md](docs/performance-fork.md) and
+[the Sleuth Kit's](https://github.com/Override-6/sleuthkit/blob/perf/parallel-image-reads/docs/performance-fork.md).
 
 **Interface**
 - Fewer queries when browsing the tree, coalesced refreshes during ingest, a
@@ -80,22 +98,28 @@ ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
 
 ## Performance
 
-Measured on one machine (Intel i7-13700H, 32 GB RAM) with one 26 GB NTFS disk
-image in E01 format and default ingest modules, one run each. Treat the figures
-as an indication rather than a benchmark suite.
+One headless run each (new case, add image, ingest with the default modules) on
+one machine (Intel i7-13700H, 32 GB RAM, Windows 11) with one 27.4 GB NTFS disk
+image in E01 format. Treat the figures as an indication rather than a benchmark
+suite.
 
-| Complete headless run (new case, add image, ingest) | Time |
-|---|---|
-| Autopsy 4.23.1 (2 file ingest threads by default) | 63 min 45 s |
-| This fork, first optimization stage (12 threads by default) | 31 min 32 s |
+| Complete run | Time | Compared with 4.23.1 |
+|---|---|---|
+| Autopsy 4.23.1 (2 file ingest threads by default) | 63 min 45 s | |
+| This fork, first optimization stage | 31 min 32 s | 2.0 times faster |
+| This fork, current | **6 min 34 s** | **9.7 times faster** |
 
-Both runs produced the same files, hashes, file types and artifact counts.
+| Step | 4.23.1 | Current |
+|---|---|---|
+| Adding the image, with source type detection | 5 min 21 s | 48 s |
+| Ingest | 56 min 41 s | 4 min 42 s |
 
-The first stage did not yet include the Sleuth Kit change, the concurrent data
-source modules or the feeder threads; their effect on a full ingest has not been
-measured yet. In a separate random read test on the same image, the patched
-Sleuth Kit went from about 180 MB/s (whatever the number of threads) to about
-700 MB/s with 12 threads, with identical data.
+The current run found the same numbers of files, hashes, typed, extracted and
+carved files and central repository entries as 4.23.1. A few results differ
+because of fixes, and **one known defect remains**: 10 compressed browser cache
+files lost their Brotli file type. Step times, test conditions, every
+difference and known issues are in
+[docs/performance-fork.md](docs/performance-fork.md#7-a-complete-run).
 
 ## Status
 

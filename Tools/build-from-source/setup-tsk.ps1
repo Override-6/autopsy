@@ -8,8 +8,9 @@
     2. Builds libtsk_jni.dll with MSBuild.
     3. Takes the Sleuth Kit jars and third party native libraries from the
        official Autopsy release (downloaded if not supplied).
-    4. Replaces libtsk_jni.dll inside sleuthkit-<version>.jar with the patched
-       build and lays everything out as the Autopsy build expects.
+    4. Compiles the patched Sleuth Kit Java code, puts it and the patched
+       libtsk_jni.dll into sleuthkit-<version>.jar and lays everything out as
+       the Autopsy build expects.
 
     The resulting folder is then used as TSK_HOME for "ant build".
 
@@ -137,14 +138,40 @@ Get-ChildItem (Join-Path $modules 'lib\amd64') -Filter '*.dll' |
     Where-Object { $_.Name -ne 'libtsk_jni.dll' } |
     Copy-Item -Destination $releaseDir -Force
 
-# --- 4. Put the patched DLL in the jar --------------------------------------
+# --- 4. Compile the Java code and put it and the DLL in the jar --------------
 $stage = Join-Path $Destination 'jar-patch'
+if (Test-Path $stage) {
+    Remove-Item -Recurse -Force $stage -Confirm:$false
+}
+$classes = Join-Path $stage 'classes'
+New-Item -ItemType Directory -Force $classes | Out-Null
+
+Write-Host 'Compiling the Sleuth Kit Java code...'
+$javaSource = Join-Path $tsk 'bindings\java\src\org'
+$sources = Get-ChildItem $javaSource -Recurse -Filter '*.java' |
+    Where-Object { $_.FullName -notmatch '\\Examples\\' }
+# The libraries the Java code uses, as shipped with the Autopsy release.
+$classPath = Get-ChildItem $ext -Filter '*.jar' |
+    Where-Object { $_.Name -notlike 'sleuthkit*' } |
+    ForEach-Object { $_.FullName }
+# javac reads long argument lists from a file; it needs forward slashes there.
+$arguments = @('-nowarn', '-g', '-encoding', 'iso-8859-1', '--release', '17',
+    '-cp', ('"' + (($classPath -join ';') -replace '\\', '/') + '"'),
+    '-d', ('"' + ($classes -replace '\\', '/') + '"'))
+$arguments += $sources | ForEach-Object { '"' + ($_.FullName -replace '\\', '/') + '"' }
+$argumentFile = Join-Path $stage 'javac-arguments.txt'
+[System.IO.File]::WriteAllLines($argumentFile, [string[]]$arguments)
+Invoke-Checked 'javac' { & (Join-Path $JdkHome 'bin\javac.exe') "@$argumentFile" }
+
 foreach ($arch in 'amd64', 'x86_64') {
     $folder = Join-Path $stage "NATIVELIBS\$arch\win"
     New-Item -ItemType Directory -Force $folder | Out-Null
     Copy-Item $dll $folder -Force
 }
 $jar = Join-Path $distDir $jarSource.Name
+Invoke-Checked 'jar update (classes)' {
+    & (Join-Path $JdkHome 'bin\jar.exe') uf $jar -C $classes org
+}
 Invoke-Checked 'jar update' {
     & (Join-Path $JdkHome 'bin\jar.exe') uf $jar -C $stage 'NATIVELIBS/amd64/win/libtsk_jni.dll' -C $stage 'NATIVELIBS/x86_64/win/libtsk_jni.dll'
 }

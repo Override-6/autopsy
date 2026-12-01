@@ -420,16 +420,16 @@ public final class UserPreferences {
     }
 
     /**
-     * Gets the recommended number of file ingest threads for this machine: all
-     * but two of the available processors (leaving room for the data source,
-     * artifact and result ingest threads, Solr and the UI), at least one and
-     * at most twelve.
+     * Gets the recommended number of file ingest threads for this machine: one
+     * per available processor. The threads often wait for the disk or the case
+     * database, so the other ingest threads, Solr and the UI still get
+     * processor time.
      *
      * @return The recommended number of file ingest threads.
      */
     public static int getRecommendedNumberOfFileIngestThreads() {
         int availableProcessors = Runtime.getRuntime().availableProcessors();
-        return Math.max(1, Math.min(availableProcessors - 2, 12));
+        return Math.max(1, availableProcessors);
     }
 
     public static void setNumberOfFileIngestThreads(int value) {
