@@ -114,3 +114,6 @@ hs_err_pid*.log
 /Tools/autopsy-mcp-stdio/dist/
 
 .claude
+
+# Downloads and the patched Sleuth Kit used by build.ps1
+/.build/

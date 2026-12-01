@@ -1,8 +1,7 @@
 /*
  * Autopsy Forensic Browser
  *
- * Copyright 2026 Basis Technology Corp.
- * Contact: carrier <at> sleuthkit <dot> org
+ * Copyright 2026
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
