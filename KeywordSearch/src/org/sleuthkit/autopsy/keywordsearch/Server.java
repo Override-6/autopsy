@@ -250,8 +250,10 @@ public class Server {
     private static final String CORE_PROPERTIES = "core.properties";
     private static final boolean DEBUG = false;//(Version.getBuildType() == Version.Type.DEVELOPMENT);
     private static final int NUM_COLLECTION_CREATION_RETRIES = 5;
-    private static final int NUM_EMBEDDED_SERVER_RETRIES = 12;  // attempt to connect to embedded Solr server for 1 minute
-    private static final int EMBEDDED_SERVER_RETRY_WAIT_SEC = 5;
+    // Attempt to connect to the embedded Solr server for 1 minute. A new server takes a few
+    // seconds to start, so it is asked every second, not every 5 s, to not find out late.
+    private static final int NUM_EMBEDDED_SERVER_RETRIES = 60;
+    private static final int EMBEDDED_SERVER_RETRY_WAIT_SEC = 1;
 
     public enum CORE_EVT_STATES {
 

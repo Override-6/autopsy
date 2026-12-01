@@ -25,6 +25,7 @@ import org.openide.util.lookup.ServiceProvider;
 import org.openide.util.lookup.ServiceProviders;
 import org.sleuthkit.autopsy.appservices.AutopsyService;
 import org.sleuthkit.autopsy.casemodule.Case;
+import org.sleuthkit.autopsy.core.RuntimeProperties;
 import org.sleuthkit.autopsy.casemodule.services.TagNameDefinition;
 import org.sleuthkit.autopsy.progress.ProgressIndicator;
 import org.sleuthkit.datamodel.TagName;
@@ -116,7 +117,13 @@ public class ImageGalleryService implements AutopsyService {
                 addProjetVicTagSet(context.getCase());
             }
 
-            ImageGalleryController.createController(context.getCase());
+            // The Image Gallery database and its controller need the graphics system of
+            // the desktop application. Without it, as in command line processing, opening
+            // them took seconds and failed, so they are left to the application that
+            // shows the case.
+            if (RuntimeProperties.runningWithGUI()) {
+                ImageGalleryController.createController(context.getCase());
+            }
         } catch (TskCoreException ex) {
             throw new AutopsyServiceException("Error opening Image Gallery databases", ex);
         }

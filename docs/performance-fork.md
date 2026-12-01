@@ -388,6 +388,28 @@ text, apart from two places in which a plugin prints a changing number (two plai
 runs differ there too). It was not built: it would add complexity for about 30 to
 40 s, and the tool and its plugins are unchanged.
 
+## 15. Two waits before ingest
+
+**Where the run goes.** Of 267 s, about 100 s were before ingest: about 19 s for the
+platform to load (mostly waiting for the disk, with the main thread using 2 to 3 s
+of processor time), about 22 s to create the case, about 49 s to add the image,
+and about 5 s to start the ingest modules.
+
+**Solr.** Keyword search starts its Solr server in a background thread at start
+up, and opening the case waits for it. The server is asked whether it is ready
+every 5 s, so it could be found ready up to 5 s late. It is now asked every
+second, for the same total of one minute.
+
+**Image Gallery.** Opening a case also opened the Image Gallery database and
+controller, which need the graphics system of the desktop application. Without it,
+as in headless processing, this took about 3 s and failed with an error. The
+controller was never registered then, so nothing used it. It is now only opened
+with the desktop application. The Project VIC tag set that the service also makes
+is still made in every case.
+
+**Measured.** The case opens at 29 s instead of 41 s. The complete run took 249 s,
+against 267 s. The case contents are the same, and the error is gone.
+
 ## Known issues
 
 - Module run times of data source modules that run at the same time can be
