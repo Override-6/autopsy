@@ -3,7 +3,7 @@
 A fork of [Autopsy](https://github.com/sleuthkit/autopsy), the digital forensics
 platform, focused on speed: faster ingest, a more responsive interface and a
 headless command line mode. It is built together with a
-[patched Sleuth Kit](https://github.com/Override-6/sleuthkit/tree/perf/parallel-image-reads).
+[patched Sleuth Kit](https://github.com/Override-6/sleuthkit/tree/develop-4.1x).
 
 This is an independent fork, not an official Autopsy release. The upstream
 documentation in [README.txt](README.txt) still applies unless stated here.
@@ -22,7 +22,7 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --override "-
 Then, in a new terminal:
 
 ```powershell
-git clone --depth 1 --branch perf/overhaul https://github.com/Override-6/autopsy.git
+git clone --depth 1 --branch develop https://github.com/Override-6/autopsy.git
 cd autopsy
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 powershell -ExecutionPolicy Bypass -File .\run.ps1
@@ -51,9 +51,8 @@ Run a complete analysis without a window:
 Progress is printed every 30 seconds, module run times are printed at the end,
 and the exit code is 0 on success. Options are those of Autopsy's command line
 ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
-`--listAllDataSources`, `--listAllIngestProfiles`). `--generateReports` needs a
-report profile, made beforehand in the desktop application's command line
-ingest options.
+`--listAllDataSources`, `--listAllIngestProfiles`). Without a report profile,
+`--generateReports` saves a default one: an HTML report of all results.
 
 ## What changed
 
@@ -77,6 +76,12 @@ ingest options.
   archive extractor no longer searches the whole data source for the files it
   already extracted.
 
+**Module interface**
+- File ingest modules can report their findings instead of writing them
+  (`AnalyzingFileIngestModule`); one thread merges and saves them in batches.
+  Modules with the old interface still work. This did not change ingest time.
+  See [the notes](docs/performance-fork.md#9-file-modules-report-their-findings).
+
 **Sleuth Kit** (this fork needs it)
 - Several threads can read and decompress the same E01 image at once, and
   reads go through a block cache.
@@ -86,7 +91,7 @@ ingest options.
 
 How these problems were found, with measurements:
 [docs/performance-fork.md](docs/performance-fork.md) and
-[the Sleuth Kit's](https://github.com/Override-6/sleuthkit/blob/perf/parallel-image-reads/docs/performance-fork.md).
+[the Sleuth Kit's](https://github.com/Override-6/sleuthkit/blob/develop-4.1x/docs/performance-fork.md).
 
 **Interface**
 - Fewer queries when browsing the tree, coalesced refreshes during ingest, a

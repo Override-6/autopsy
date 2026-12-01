@@ -3,7 +3,7 @@
 This document records the problems that kept ingest from using the processor,
 how they were found, what was changed and what was measured. Changes to the
 Sleuth Kit (image reading and loading, the case database) are described in
-[its own document](https://github.com/Override-6/sleuthkit/blob/perf/parallel-image-reads/docs/performance-fork.md).
+[its own document](https://github.com/Override-6/sleuthkit/blob/develop-4.1x/docs/performance-fork.md).
 
 All measurements come from **one machine** (Intel i7-13700H, 20 logical
 processors, 32 GB RAM, Windows 11) and **one image** (a 27 GB Windows NTFS disk
@@ -203,8 +203,102 @@ runs. All three are fixed.
   the database returned files, since only the first of several equal shortcuts
   becomes a result. Recent Activity now sorts jump lists and shortcuts by path.
 
+## 9. File modules report their findings
+
+**Problem.** A file ingest module returned only a status. It changed a shared,
+mutable file object and wrote results to the case database itself, from every
+ingest thread. One module could save over what another had saved (the Brotli
+types in section 8), and ingest threads waited for the database.
+
+**Change.** A module that implements `AnalyzingFileIngestModule` gets a read
+only `FileView` and reports to a `FileFindings`:
+
+```java
+public ProcessResult analyze(FileView file, FileFindings findings) {
+    String type = detector.getMIMEType(file, findings);
+    findings.addAnalysisResult(AnalysisResultDraft
+            .builder(artifactType, score, moduleName, jobId)
+            .attributes(attributes)
+            .unlessExists(attributes)                   // optional
+            .onSaved(artifact -> postMessage(artifact)) // optional
+            .build());
+    return ProcessResult.OK;
+}
+```
+
+- Findings are applied to the file in one place, which holds the merge rules
+  (an unknown type never replaces a known one).
+- One writer thread per job saves them: a batch ends at 500 files, about 100
+  artifacts or after a second. File properties go in one transaction and the
+  artifacts in another; they are then posted, one call per module. If the
+  artifact transaction fails, the artifacts are saved one at a time.
+- A tier of the job does not end before the writer has caught up. Results
+  posted while pipelines shut down would not be analyzed by later modules.
+- Cancelling all jobs no longer holds the lock that posting results needs.
+- Modules with the old interface work as before.
+
+Hash lookup, file type identification, extension mismatch, interesting files,
+central repository, embedded file extraction, encryption detection, picture
+analysis (with its processors), keyword search, e-mail parsing, PhotoRec,
+Scalpel, YARA, object detection and the GPX Python module use it. Some writes
+need their outcome at once and stay direct: new files, e-mail messages with
+their accounts and attachments, GPS tracks and routes, and the central
+repository. The malware scan module keeps the old interface because it saves
+results after files have left the pipeline.
+
+**Limits.** The compiler does not enforce that a module leaves the file alone
+(`FileView.getContent()` exists for libraries that need the object). Results
+cannot be queried while their file is still being analyzed. There are no
+batched lookups, and duplicates are still looked up one result at a time.
+
+**Measured.** The design changes how results are saved, not how long ingest
+takes: three complete runs without report generation took 5:43, 5:45 and 5:45,
+against 5:47 before. The data source integrity check still takes nearly all of
+ingest. In one recording, ingest threads waited 346 thread seconds in total for
+room in the writer's queue, and 310 for the central repository to be written.
+
+**Checked.** A test program checks the merge rules, saving to a real case
+database and the writer thread (38 checks). A folder made to reach the module
+paths (archives, encrypted and nested archives, photo metadata, GPS files, a
+mailbox) gave the same 17 results before and after, apart from random thread
+identifiers and object IDs. On the disk image, the case contents are the same
+apart from thumbnail times, object IDs and the report. Keyword search, YARA,
+object detection and Scalpel were compiled but not run, and the desktop
+application and cancelling a running ingest were not tested.
+
+## 10. Headless report generation without a profile
+
+`--generateReports` failed on a new installation, which has no report profile.
+When no profile is named and the default one is missing, a default profile is
+now saved: an HTML report of all results. Checked in four cases: a new
+installation, an existing profile (left unchanged), a missing named profile and
+a damaged profile (both still errors, nothing overwritten). A failure inside a
+report module is still only logged.
+
+## 11. Where processor time goes
+
+Measured on the disk image run with sampling by Java Flight Recorder and, in a
+separate run, the CPU use of every process. Samples show where Java code runs;
+they leave out much of the native work and are not seconds.
+
+- The Autopsy process used about 2,160 CPU seconds, a third of the 20 logical
+  processors.
+- **File type detection: 72% of the Java samples,** nearly all of it Tika
+  matching byte patterns. For a recognized file the matching runs twice, once
+  on the content and again with the file name; the second pass is about a
+  quarter of all Java samples.
+- Interesting files rules: 13% of the Java samples, mostly regular
+  expressions.
+- Hashing the 34 GB of files with MD5 and SHA-256 costs about 74 CPU seconds
+  at the speed measured on one thread (655 and 1,528 MB/s).
+- The Java compiler reported 159 seconds of compiling; garbage collection used
+  65 CPU seconds.
+- Other processes: Windows Defender about 470 CPU seconds, the search indexer
+  about 130, RegRipper about 120.
+
 ## Known issues
 
-- **`--generateReports` needs a report profile** named `CommandLineIngest`
-  (or the one named in the option), which is made in the desktop application's
-  Options panel. A new installation has none.
+- Module run times of data source modules that run at the same time can be
+  listed under each other's names (seen for the integrity check).
+- A failure inside a report module is only logged, so a headless run can still
+  report success.

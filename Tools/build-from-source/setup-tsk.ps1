@@ -4,7 +4,7 @@
     fork on Windows (x64).
 
 .DESCRIPTION
-    1. Clones the patched Sleuth Kit (branch perf/parallel-image-reads).
+    1. Clones the patched Sleuth Kit (branch develop-4.1x).
     2. Builds libtsk_jni.dll with MSBuild.
     3. Takes the Sleuth Kit jars and third party native libraries from the
        official Autopsy release (downloaded if not supplied).
@@ -33,7 +33,7 @@ param(
     [string]$JdkHome = $env:JAVA_HOME,
     [string]$AutopsyRelease,
     [string]$Repository = 'https://github.com/Override-6/sleuthkit.git',
-    [string]$Branch = 'perf/parallel-image-reads',
+    [string]$Branch = 'develop-4.1x',
     [string]$ReleaseVersion = '4.23.1'
 )
 
@@ -162,6 +162,17 @@ $arguments += $sources | ForEach-Object { '"' + ($_.FullName -replace '\\', '/')
 $argumentFile = Join-Path $stage 'javac-arguments.txt'
 [System.IO.File]::WriteAllLines($argumentFile, [string[]]$arguments)
 Invoke-Checked 'javac' { & (Join-Path $JdkHome 'bin\javac.exe') "@$argumentFile" }
+
+# The message files go in too: the jar of the release has those of the release
+# only, and the classes fail to load without the newer messages.
+$javaRoot = Split-Path $javaSource -Parent
+Get-ChildItem $javaSource -Recurse -File |
+    Where-Object { $_.Name -like '*.properties*' } |
+    ForEach-Object {
+        $target = Join-Path $classes $_.FullName.Substring($javaRoot.Length + 1)
+        New-Item -ItemType Directory -Force (Split-Path $target -Parent) | Out-Null
+        Copy-Item $_.FullName $target -Force
+    }
 
 foreach ($arch in 'amd64', 'x86_64') {
     $folder = Join-Path $stage "NATIVELIBS\$arch\win"
