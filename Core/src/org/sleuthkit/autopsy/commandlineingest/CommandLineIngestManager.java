@@ -380,6 +380,11 @@ public class CommandLineIngestManager extends CommandLineManager {
                                 String reportName = inputs.get(CommandLineCommand.InputType.REPORT_PROFILE_NAME.name());
                                 if (reportName == null) {
                                     reportName = CommandLineIngestSettingsPanel.getDefaultReportingConfigName();
+                                    if (ReportGenerator.createDefaultConfigurationIfMissing(reportName)) {
+                                        String msg = "No report configuration was set up, saved a default one: HTML report of all results"; //NON-NLS
+                                        LOGGER.log(Level.INFO, msg);
+                                        System.out.println(msg);
+                                    }
                                 }
 
                                 // generate reports

@@ -50,6 +50,7 @@ import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.python.FactoryClassNameNormalizer;
 import org.sleuthkit.autopsy.report.GeneralReportSettings;
 import org.sleuthkit.autopsy.report.ReportProgressPanel;
+import org.sleuthkit.autopsy.report.modules.html.HTMLReport;
 import org.sleuthkit.autopsy.report.ReportProgressPanel.ReportStatus;
 import org.sleuthkit.datamodel.AbstractFile;
 import org.sleuthkit.datamodel.SleuthkitCase;
@@ -91,6 +92,46 @@ public class ReportGenerator {
                 errorString += error + "\n";
             }
             progressIndicator.updateStatusLabel(errorString);
+        }
+    }
+
+    /**
+     * Saves a default reporting configuration under a name that has none yet:
+     * the HTML report of all of the results of all of the data sources. This
+     * lets reports be generated where no one can configure them first, as in
+     * command line processing on a new installation. A configuration that
+     * exists is left as it is, even one that cannot be read.
+     *
+     * @param configName The name of the reporting configuration.
+     *
+     * @return True if the default configuration was saved, false if a
+     *         configuration with the name exists.
+     *
+     * @throws ReportGenerationException if the configuration cannot be saved.
+     */
+    public static boolean createDefaultConfigurationIfMissing(String configName) throws ReportGenerationException {
+        synchronized (ReportingConfigLoader.class) {
+            if (ReportingConfigLoader.configExists(configName)) {
+                return false;
+            }
+            ReportingConfig config = new ReportingConfig(configName);
+            // Nothing is selected or excluded: the report reads the result
+            // types and tags of the case when it is generated.
+            config.setTableReportSettings(new TableReportSettings(new HashMap<>(), new HashMap<>(), false,
+                    TableReportSettings.TableReportOption.ALL_RESULTS));
+            config.setFileReportSettings(new FileReportSettings(new HashMap<>()));
+            config.setGeneralReportSettings(new GeneralReportSettings());
+            HTMLReport htmlReport = HTMLReport.getDefault();
+            Map<String, ReportModuleConfig> moduleConfigs = new HashMap<>();
+            moduleConfigs.put(FactoryClassNameNormalizer.normalize(htmlReport.getClass().getCanonicalName()),
+                    new ReportModuleConfig(htmlReport, true));
+            config.setModuleConfigs(moduleConfigs);
+            try {
+                ReportingConfigLoader.saveConfig(config);
+            } catch (ReportConfigException ex) {
+                throw new ReportGenerationException("Unable to save the default reporting configuration " + configName, ex); //NON-NLS
+            }
+            return true;
         }
     }
 
