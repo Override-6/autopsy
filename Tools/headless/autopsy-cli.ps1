@@ -56,6 +56,18 @@ if (-not $Arguments -or $Arguments.Count -eq 0) {
     exit 2
 }
 
+# "pwsh -File" (PowerShell 7) splits arguments such as --caseBaseDir=C:\cases
+# at the drive colon into "--caseBaseDir=C" and "\cases". Put them back together.
+$joined = @()
+for ($i = 0; $i -lt $Arguments.Count; $i++) {
+    $value = $Arguments[$i]
+    if ($value -match '^--\w+=[A-Za-z]$' -and $i + 1 -lt $Arguments.Count -and $Arguments[$i + 1] -match '^[\\/]') {
+        $value = $value + ':' + $Arguments[++$i]
+    }
+    $joined += $value
+}
+$Arguments = $joined
+
 New-Item -ItemType Directory -Force $UserDir | Out-Null
 $consoleLog = Join-Path $UserDir 'var\log\cli-console.log'
 if (Test-Path $consoleLog) {
@@ -95,6 +107,9 @@ Write-NewOutput
 
 $exitCode = $process.ExitCode
 if ($exitCode -ne 0) {
+    # Command line errors are only written to the log.
+    Select-String -Path (Join-Path $UserDir 'var\log\autopsy.log.0') -Pattern '^SEVERE: ' -ErrorAction SilentlyContinue |
+        Select-Object -Last 3 | ForEach-Object { [Console]::Error.WriteLine($_.Line) }
     [Console]::Error.WriteLine("Autopsy exited with code $exitCode. Logs: $(Join-Path $UserDir 'var\log')")
 }
 exit $exitCode

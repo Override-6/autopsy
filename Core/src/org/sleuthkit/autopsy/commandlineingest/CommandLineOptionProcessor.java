@@ -19,6 +19,7 @@
 package org.sleuthkit.autopsy.commandlineingest;
 
 import java.beans.PropertyChangeListener;
+import java.awt.GraphicsEnvironment;
 import java.beans.PropertyChangeSupport;
 import java.io.File;
 import java.util.ArrayList;
@@ -106,6 +107,14 @@ public class CommandLineOptionProcessor extends OptionProcessor {
         System.out.println("Processing Autopsy command line options");
         setState(ProcessState.RUNNING);
         changes.firePropertyChange(PROCESSING_STARTED, false, true);
+
+        if (values.containsKey(defaultArgument) && GraphicsEnvironment.isHeadless()) {
+            // A plain argument means "open this case in the window", which a
+            // headless run cannot do: it would wait forever.
+            String message = "Unexpected argument: " + String.join(" ", values.get(defaultArgument)); //NON-NLS
+            System.err.println(message);
+            handleError(message);
+        }
 
         if (values.containsKey(defaultArgument)) {
             defaultArgumentValue = values.get(defaultArgument)[0];
