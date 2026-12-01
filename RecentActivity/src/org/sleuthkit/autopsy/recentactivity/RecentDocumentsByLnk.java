@@ -128,10 +128,14 @@ class RecentDocumentsByLnk extends Extract {
                         NbBundle.getMessage(this.getClass(),
                                 "RecentDocumentsByLnk.parentModuleName.noSpace"),
                         Util.findID(dataSource, path)));
-                bbattributes.add(new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_DATETIME_ACCESSED,
-                        NbBundle.getMessage(this.getClass(),
-                                "RecentDocumentsByLnk.parentModuleName.noSpace"),
-                        recentFile.getCrtime()));
+                // LNK files extracted from jump lists have no file system
+                // times; do not report the epoch (1970) as the access time.
+                if (recentFile.getCrtime() > 0) {
+                    bbattributes.add(new BlackboardAttribute(ATTRIBUTE_TYPE.TSK_DATETIME_ACCESSED,
+                            NbBundle.getMessage(this.getClass(),
+                                    "RecentDocumentsByLnk.parentModuleName.noSpace"),
+                            recentFile.getCrtime()));
+                }
                 try {
                     BlackboardArtifact bba = createArtifactWithAttributes(BlackboardArtifact.Type.TSK_RECENT_OBJECT, recentFile, bbattributes);
                     if (bba != null) {

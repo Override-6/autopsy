@@ -122,25 +122,21 @@ public final class RAImageIngestModule implements DataSourceIngestModule {
 
         progressBar.switchToDeterminate(extractors.size());
 
-        ArrayList<String> errors = new ArrayList<>();
+        List<String> errors = java.util.Collections.synchronizedList(new ArrayList<>());
 
-        for (int i = 0; i < extractors.size(); i++) {
-            Extract extracter = extractors.get(i);
-            if (context.dataSourceIngestIsCancelled()) {
-                logger.log(Level.INFO, "Recent Activity has been canceled, quitting before {0}", extracter.getDisplayName()); //NON-NLS
-                break;
+        if (Boolean.getBoolean("autopsy.ingest.sequentialDataSourceModules")) {
+            for (int i = 0; i < extractors.size(); i++) {
+                Extract extracter = extractors.get(i);
+                if (context.dataSourceIngestIsCancelled()) {
+                    logger.log(Level.INFO, "Recent Activity has been canceled, quitting before {0}", extracter.getDisplayName()); //NON-NLS
+                    break;
+                }
+                progressBar.progress(extracter.getDisplayName(), i);
+                runExtractor(extracter, dataSource, progressBar, errors);
+                progressBar.progress(i + 1);
             }
-
-            progressBar.progress(extracter.getDisplayName(), i);
-
-            try {
-                extracter.process(dataSource, progressBar);
-            } catch (Exception ex) {
-                logger.log(Level.SEVERE, "Exception occurred in " + extracter.getDisplayName(), ex); //NON-NLS
-                errors.add(NbBundle.getMessage(this.getClass(), "RAImageIngestModule.process.errModErrs", RecentActivityExtracterModuleFactory.getModuleName()));
-            }
-            progressBar.progress(i + 1);
-            errors.addAll(extracter.getErrorMessages());
+        } else {
+            runExtractorsConcurrently(dataSource, progressBar, errors);
         }
 
         // create the final message for inbox
@@ -192,6 +188,101 @@ public final class RAImageIngestModule implements DataSourceIngestModule {
         services.postMessage(inboxMsg);
 
         return ProcessResult.OK;
+    }
+
+    /**
+     * Runs an extractor, collecting its errors.
+     */
+    private void runExtractor(Extract extracter, Content dataSource, DataSourceIngestModuleProgress progressBar, List<String> errors) {
+        long startMillis = System.currentTimeMillis();
+        try {
+            extracter.process(dataSource, progressBar);
+        } catch (Exception ex) {
+            logger.log(Level.SEVERE, "Exception occurred in " + extracter.getDisplayName(), ex); //NON-NLS
+            errors.add(NbBundle.getMessage(this.getClass(), "RAImageIngestModule.process.errModErrs", RecentActivityExtracterModuleFactory.getModuleName()));
+        }
+        errors.addAll(extracter.getErrorMessages());
+        logger.log(Level.INFO, String.format("Recent Activity extractor %s ran for %.1f s", extracter.getDisplayName(), (System.currentTimeMillis() - startMillis) / 1000.0)); //NON-NLS
+    }
+
+    /**
+     * Runs the extractors concurrently while respecting their dependencies:
+     *
+     * Phase 1, concurrently: each independent extractor (recycle bin, jump
+     * lists, LNK files, SRUM, prefetch, thumbcache, each web browser), and the
+     * registry -> OS -> data source usage chain (in that order).
+     *
+     * Phase 2, concurrently, after the web browsers: search engine queries, web
+     * account types, zone identifiers.
+     *
+     * Phase 3: domain categorization, which uses the results of all of the
+     * above.
+     */
+    private void runExtractorsConcurrently(Content dataSource, DataSourceIngestModuleProgress progressBar, List<String> errors) {
+        java.util.concurrent.atomic.AtomicInteger completed = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.function.Consumer<Extract> run = extracter -> {
+            if (context.dataSourceIngestIsCancelled()) {
+                return;
+            }
+            progressBar.progress(extracter.getDisplayName(), completed.get());
+            runExtractor(extracter, dataSource, progressBar, errors);
+            progressBar.progress(completed.incrementAndGet());
+        };
+
+        List<Runnable> phaseOne = new ArrayList<>();
+        List<Runnable> phaseTwo = new ArrayList<>();
+        List<Extract> phaseThree = new ArrayList<>();
+        List<Extract> registryChain = new ArrayList<>();
+        // The LNK extractor also processes the LNK files that the jump list
+        // extractor extracts, so it runs after it.
+        List<Extract> lnkChain = new ArrayList<>();
+        for (Extract extracter : extractors) {
+            if (extracter instanceof ExtractRegistry || extracter instanceof ExtractOs || extracter instanceof DataSourceUsageAnalyzer) {
+                registryChain.add(extracter);
+            } else if (extracter instanceof ExtractJumpLists || extracter instanceof RecentDocumentsByLnk) {
+                lnkChain.add(extracter);
+            } else if (extracter instanceof SearchEngineURLQueryAnalyzer || extracter instanceof ExtractWebAccountType || extracter instanceof ExtractZoneIdentifier) {
+                phaseTwo.add(() -> run.accept(extracter));
+            } else if (extracter instanceof DomainCategoryRunner) {
+                phaseThree.add(extracter);
+            } else {
+                phaseOne.add(() -> run.accept(extracter));
+            }
+        }
+        phaseOne.add(() -> registryChain.forEach(run));
+        phaseOne.add(() -> lnkChain.forEach(run));
+
+        runConcurrently(phaseOne);
+        runConcurrently(phaseTwo);
+        phaseThree.forEach(run);
+    }
+
+    /**
+     * Runs tasks concurrently and waits for all of them to complete.
+     */
+    private void runConcurrently(List<Runnable> tasks) {
+        if (tasks.isEmpty()) {
+            return;
+        }
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(tasks.size(), // One thread per independent extractor; the OS shares the processors.
+                new com.google.common.util.concurrent.ThreadFactoryBuilder().setNameFormat("RA-extractor-%d").build());
+        try {
+            List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+            for (Runnable task : tasks) {
+                futures.add(pool.submit(task));
+            }
+            for (java.util.concurrent.Future<?> future : futures) {
+                try {
+                    future.get();
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    logger.log(Level.SEVERE, "Recent Activity extractor failed", ex); //NON-NLS
+                }
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Override

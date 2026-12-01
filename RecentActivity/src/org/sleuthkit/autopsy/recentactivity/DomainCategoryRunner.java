@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -175,6 +176,37 @@ class DomainCategoryRunner extends Extract {
         return Long.compare(a.getId(), b.getId());
     };
 
+    /**
+     * Gets the attributes of an artifact by attribute type ID (the first
+     * attribute of each type), as the sort comparator did.
+     */
+    private static Map<Integer, BlackboardAttribute> getAttributesByTypeId(BlackboardArtifact artifact) {
+        try {
+            return artifact.getAttributes()
+                    .stream()
+                    .collect(Collectors.toMap(attr -> attr.getAttributeType().getTypeID(), attr -> attr, (attr1, attr2) -> attr1));
+        } catch (TskCoreException ex) {
+            logger.log(Level.WARNING, "There was an error fetching attributes for artifacts", ex);
+            return Collections.emptyMap();
+        }
+    }
+
+    /**
+     * Same ordering as ARTIFACT_COMPARATOR, using preloaded attributes: latest
+     * access time first, then URL (case insensitive), then artifact ID.
+     */
+    private static int compareArtifacts(BlackboardArtifact a, Map<Integer, BlackboardAttribute> attrMapA, BlackboardArtifact b, Map<Integer, BlackboardAttribute> attrMapB) {
+        int timeCompare = Long.compare(getTimeOrZero(attrMapA, DATETIME_ACCESSED_TYPEID), getTimeOrZero(attrMapB, DATETIME_ACCESSED_TYPEID));
+        if (timeCompare != 0) {
+            return -timeCompare;
+        }
+        int urlCompare = getStringOrEmpty(attrMapA, URL_TYPEID).compareToIgnoreCase(getStringOrEmpty(attrMapB, URL_TYPEID));
+        if (urlCompare != 0) {
+            return urlCompare;
+        }
+        return Long.compare(a.getId(), b.getId());
+    }
+
     private Content dataSource;
     private List<DomainCategorizer> domainProviders = Collections.emptyList();
 
@@ -300,15 +332,22 @@ class DomainCategoryRunner extends Extract {
      *
      * @throws TskCoreException
      */
-    private ArtifactHost getDomainAndHost(BlackboardArtifact artifact) throws TskCoreException {
+    private ArtifactHost getDomainAndHost(BlackboardArtifact artifact, Map<Integer, BlackboardAttribute> attributes, Map<Long, AbstractFile> filesById) throws TskCoreException {
         // make sure there is attached file
-        AbstractFile file = tskCase.getAbstractFileById(artifact.getObjectID());
+        long fileId = artifact.getObjectID();
+        AbstractFile file;
+        if (filesById.containsKey(fileId)) {
+            file = filesById.get(fileId);
+        } else {
+            file = tskCase.getAbstractFileById(fileId);
+            filesById.put(fileId, file);
+        }
         if (file == null) {
             return null;
         }
 
         // get the host from the url attribute and the domain from the attribute
-        BlackboardAttribute urlAttr = artifact.getAttribute(new BlackboardAttribute.Type(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_URL));
+        BlackboardAttribute urlAttr = attributes.get(URL_TYPEID);
         String urlString = null;
         String host = null;
         if (urlAttr != null) {
@@ -319,7 +358,7 @@ class DomainCategoryRunner extends Extract {
         }
 
         // get the domain from the attribute
-        BlackboardAttribute domainAttr = artifact.getAttribute(new BlackboardAttribute.Type(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_DOMAIN));
+        BlackboardAttribute domainAttr = attributes.get(BlackboardAttribute.ATTRIBUTE_TYPE.TSK_DOMAIN.getTypeID());
         String domainString = null;
         if (domainAttr != null) {
             domainString = domainAttr.getValueString();
@@ -381,7 +420,21 @@ class DomainCategoryRunner extends Extract {
                     Arrays.asList(dataSource.getId()));
 
             logger.log(Level.INFO, "Processing {0} blackboard artifacts.", listArtifacts.size()); //NON-NLS
-            Collections.sort(listArtifacts, ARTIFACT_COMPARATOR);
+
+            /*
+             * Load the attributes of each artifact once. Previously the sort
+             * comparator loaded the attributes of both artifacts from the case
+             * database on every comparison (O(n log n) queries), and they were
+             * loaded again afterwards to get the URL and domain.
+             */
+            Map<Long, Map<Integer, BlackboardAttribute>> attributesByArtifactId = new HashMap<>();
+            for (BlackboardArtifact artifact : listArtifacts) {
+                attributesByArtifactId.put(artifact.getId(), getAttributesByTypeId(artifact));
+            }
+            listArtifacts.sort((a, b) -> compareArtifacts(a, attributesByArtifactId.get(a.getId()), b, attributesByArtifactId.get(b.getId())));
+
+            // Many artifacts come from the same file (e.g., a browser history database).
+            Map<Long, AbstractFile> filesById = new HashMap<>();
 
             for (BlackboardArtifact artifact : listArtifacts) {
                 // make sure we haven't cancelled
@@ -391,7 +444,7 @@ class DomainCategoryRunner extends Extract {
                 }
 
                 // get the pertinent details for this artifact.
-                ArtifactHost curArtHost = getDomainAndHost(artifact);
+                ArtifactHost curArtHost = getDomainAndHost(artifact, attributesByArtifactId.get(artifact.getId()), filesById);
                 if (curArtHost == null || isDuplicateOrAdd(hostsSeen, curArtHost.getHost())) {
                     continue;
                 }

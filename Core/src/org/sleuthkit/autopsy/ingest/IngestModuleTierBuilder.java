@@ -105,6 +105,25 @@ class IngestModuleTierBuilder {
          * Autopsy modules are added before third party modules.
          */
         addToIngestPipelineTemplate(firstStageDataSourcePipelineTemplate, javaDataSourceModuleTemplates, jythonDataSourceModuleTemplates);
+
+        /*
+         * When the data source level modules run concurrently, the Autopsy
+         * modules of the second stage (data source integrity verification,
+         * which reads the entire image) are moved to the first stage, so they
+         * run alongside the other modules instead of alone after all of the
+         * other analysis has completed.
+         */
+        if (!Boolean.getBoolean("autopsy.ingest.sequentialDataSourceModules")) {
+            java.util.Iterator<IngestModuleTemplate> iterator = secondStageDataSourcePipelineTemplate.iterator();
+            while (iterator.hasNext()) {
+                IngestModuleTemplate template = iterator.next();
+                String factoryClassName = template.getModuleFactory().getClass().getCanonicalName();
+                if (factoryClassName != null && factoryClassName.startsWith("org.sleuthkit.autopsy.")) {
+                    firstStageDataSourcePipelineTemplate.add(template);
+                    iterator.remove();
+                }
+            }
+        }
         addToIngestPipelineTemplate(filePipelineTemplate, javaFileModuleTemplates, jythonFileModuleTemplates);
         addToIngestPipelineTemplate(artifactPipelineTemplate, javaArtifactModuleTemplates, jythonArtifactModuleTemplates);
         addToIngestPipelineTemplate(resultsPipelineTemplate, javaResultModuleTemplates, jythonResultModuleTemplates);

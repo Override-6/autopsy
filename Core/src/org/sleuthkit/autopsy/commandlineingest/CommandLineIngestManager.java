@@ -633,6 +633,10 @@ public class CommandLineIngestManager extends CommandLineManager {
                                 }
                             }
                             System.out.println("Ingest completed: " + dataSource.getPath());
+                            System.out.println("Cumulative ingest module run times (all threads):");
+                            IngestManager.getInstance().getModuleRunTimes().entrySet().stream()
+                                    .sorted((e1, e2) -> Long.compare(e2.getValue(), e1.getValue()))
+                                    .forEach(entry -> System.out.println(String.format("  %-45s %10.1f s", entry.getKey(), entry.getValue() / 1000.0)));
 
                             LOGGER.log(Level.INFO, "Finished ingest modules analysis for {0} ", dataSource.getPath());
                             IngestJob.ProgressSnapshot jobSnapshot = ingestJob.getSnapshot();

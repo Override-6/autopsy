@@ -218,6 +218,17 @@ class ExtractRegistry extends Extract {
     
     private OSInfo osInfo = new OSInfo();
 
+    /**
+     * Creates a parser for the times in RegRipper output, which are UTC.
+     * (Parsing them with the default time zone shifted the times of the
+     * installed programs, shell bags, etc. by the local UTC offset.)
+     */
+    private static SimpleDateFormat newRegRipperUtcDateFormat() {
+        SimpleDateFormat format = new SimpleDateFormat("EEE MMM d HH:mm:ss yyyy", US);
+        format.setTimeZone(getTimeZone("GMT"));
+        return format;
+    }
+
     static {
         REG_RIPPER_TIME_FORMAT.setTimeZone(getTimeZone("GMT"));
     }
@@ -598,7 +609,7 @@ class ExtractRegistry extends Extract {
                     //sometimes etime will be an empty string and therefore can not be parsed into a date
                     if (etime != null && !etime.isEmpty()) {
                         try {
-                            mtime = new SimpleDateFormat("EEE MMM d HH:mm:ss yyyy", US).parse(etime).getTime();
+                            mtime = newRegRipperUtcDateFormat().parse(etime).getTime();
                             String Tempdate = mtime.toString();
                             mtime = Long.valueOf(Tempdate) / MS_IN_SEC;
                         } catch (ParseException ex) {
@@ -805,7 +816,7 @@ class ExtractRegistry extends Extract {
                                         try {
                                             String mTimeAttr = artnode.getAttribute("mtime");
                                             if (mTimeAttr != null && !mTimeAttr.isEmpty()) {
-                                                itemMtime = new SimpleDateFormat("EEE MMM d HH:mm:ss yyyy", US).parse(mTimeAttr).getTime(); //NON-NLS
+                                                itemMtime = newRegRipperUtcDateFormat().parse(mTimeAttr).getTime(); //NON-NLS
                                                 itemMtime /= MS_IN_SEC;
                                             }
                                         } catch (ParseException ex) {
@@ -1040,7 +1051,7 @@ class ExtractRegistry extends Extract {
             if (attributeType.getDisplayName().toLowerCase().contains("date")) {
                 String dateString = tokenString.toLowerCase().replace(" z", "");
                 // date format for plugin Tue Jun 23 10:27:54 2020 Z
-                SimpleDateFormat dateFormat = new SimpleDateFormat("EEE MMM d HH:mm:ss yyyy", US);
+                SimpleDateFormat dateFormat = newRegRipperUtcDateFormat();
                 Long dateLong = Long.valueOf(0);
                 try {
                     Date newDate = dateFormat.parse(dateString);

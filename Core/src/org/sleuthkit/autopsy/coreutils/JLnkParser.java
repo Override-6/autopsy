@@ -39,6 +39,9 @@ public class JLnkParser {
 
     private byte[] content;
     private static final Logger logger = Logger.getLogger(JLnkParser.class.getName());
+    // Code page of non-Unicode strings in shell links (Western European
+    // Windows); the platform default charset (UTF-8 since Java 18) mangled them.
+    private static final java.nio.charset.Charset ANSI_CHARSET = java.nio.charset.Charset.forName("windows-1252");
 
     public JLnkParser(InputStream is, int length) {
         content = new byte[length];
@@ -232,16 +235,29 @@ public class JLnkParser {
         ByteBuffer bb = ByteBuffer.wrap(content);
         bb.order(ByteOrder.LITTLE_ENDIAN);
         bb.position(offset);
+        if (!unicode) {
+            /*
+             * Non-Unicode strings are in the system code page. Decode the
+             * bytes instead of casting each (signed) byte to a char, which
+             * turned e.g. 0xE9 ("é") into U+FFE9.
+             */
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            int i = 0;
+            while (bb.remaining() > 0 && (i < maxlen || maxlen == -1)) {
+                byte b = bb.get();
+                if (b == 0) {
+                    break;
+                }
+                bytes.write(b);
+                i++;
+            }
+            return new String(bytes.toByteArray(), ANSI_CHARSET);
+        }
         StringBuilder sb = new StringBuilder(bb.limit());
         int i = 0;
-        while (bb.remaining() > 0 && (i < maxlen || maxlen == -1)) // safer  
+        while (bb.remaining() > 1 && (i < maxlen || maxlen == -1)) // safer
         {
-            char c;
-            if (unicode) {
-                c = bb.getChar();
-            } else {
-                c = (char) bb.get();
-            }
+            char c = bb.getChar();
             if (c == '\0') {
                 break;
             }
@@ -275,7 +291,7 @@ public class JLnkParser {
             CommonCLSIDS clsid = CommonCLSIDS.valueOf(Arrays.copyOfRange(idList.remove(0), 2, 18));
             switch (clsid) {
                 case CDrivesFolder:
-                    ret.add(new String(Arrays.copyOfRange(idList.remove(0), 1, 17)).split("\0")[0]);
+                    ret.add(new String(Arrays.copyOfRange(idList.remove(0), 1, 17), ANSI_CHARSET).split("\0")[0]);
                     ret.addAll(parsePathElements(idList));
                     break;
                 case CMyDocsFolder:
@@ -334,6 +350,6 @@ public class JLnkParser {
                 Logger.getLogger(JLnkParser.class.getName()).log(Level.SEVERE, null, ex);
             }
         }
-        return new String(nameArr).split("\0")[0];
+        return new String(nameArr, ANSI_CHARSET).split("\0")[0];
     }
 }

@@ -1075,6 +1075,7 @@ class SevenZipExtractor {
             implements IArchiveExtractCallback, ICryptoGetTextPassword {
 
         private final AbstractFile archiveFile;
+        private final java.util.Set<ExtractOperationResult> loggedExtractionErrors = java.util.EnumSet.noneOf(ExtractOperationResult.class);
         private final IInArchive inArchive;
         private UnpackStream unpackStream = null;
         private final Map<Integer, InArchiveItemDetails> archiveDetailsMap;
@@ -1209,11 +1210,18 @@ class SevenZipExtractor {
             final String localAbsPath = archiveDetailsMap.get(
                     inArchiveItemIndex).getLocalAbsPath();
             if (result != ExtractOperationResult.OK) {
+                /*
+                 * Log the first entry failing with a given error in this
+                 * archive as a warning, and the others at a finer level: an
+                 * archive using an unsupported compression method otherwise
+                 * logs one warning per entry (thousands for some archives).
+                 */
+                Level level = loggedExtractionErrors.add(result) ? Level.WARNING : Level.FINE;
                 if (archiveFile.isMetaFlagSet(TskData.TSK_FS_META_FLAG_ENUM.UNALLOC)) {
-                    logger.log(Level.WARNING, "Extraction of : {0} encountered error {1} (file is unallocated and may be corrupt)", //NON-NLS
+                    logger.log(level, "Extraction of : {0} encountered error {1} (file is unallocated and may be corrupt; further entries of this archive with this error are logged at FINE level)", //NON-NLS
                             new Object[]{localAbsPath, result});
                 } else {
-                    logger.log(Level.WARNING, "Extraction of : {0} encountered error {1}", //NON-NLS
+                    logger.log(level, "Extraction of : {0} encountered error {1} (further entries of this archive with this error are logged at FINE level)", //NON-NLS
                             new Object[]{localAbsPath, result});
                 }
                 unpackSuccessful = false;

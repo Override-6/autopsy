@@ -206,7 +206,29 @@ abstract class IngestPipeline<T extends IngestTask> {
                     errors.add(new IngestModuleError("Ingest Task Pipeline", ex)); //NON-NLS
                     return errors;
                 }
-                for (PipelineModule<T> module : modules) {
+                List<PipelineModule<T>> sequentialModules = modules;
+                if (runsModulesConcurrently()) {
+                    /*
+                     * Run the modules that can run concurrently in parallel
+                     * first, then the remaining ones sequentially, in their
+                     * configured order.
+                     */
+                    List<PipelineModule<T>> concurrentModules = new ArrayList<>();
+                    sequentialModules = new ArrayList<>();
+                    for (PipelineModule<T> module : modules) {
+                        if (canRunConcurrently(module)) {
+                            concurrentModules.add(module);
+                        } else {
+                            sequentialModules.add(module);
+                        }
+                    }
+                    if (concurrentModules.size() > 1) {
+                        errors.addAll(performTaskConcurrently(concurrentModules, task));
+                    } else {
+                        sequentialModules = modules;
+                    }
+                }
+                for (PipelineModule<T> module : sequentialModules) {
                     pauseIfScheduled();
                     if (ingestJobExecutor.isCancelled()) {
                         break;
@@ -327,6 +349,83 @@ abstract class IngestPipeline<T extends IngestTask> {
      */
     PipelineModule<T> getCurrentlyRunningModule() {
         return currentModule;
+    }
+
+    /**
+     * Whether this pipeline runs (some of) its modules concurrently. Only
+     * pipelines whose task is a single long running item per job (data source
+     * level pipelines) benefit from this; the default is sequential execution.
+     *
+     * @return True or false.
+     */
+    boolean runsModulesConcurrently() {
+        return false;
+    }
+
+    /**
+     * Whether a module of this pipeline can be run concurrently with the other
+     * modules of the pipeline that can, i.e., it does not depend on the
+     * results of the modules before it in the pipeline.
+     *
+     * @param module The module.
+     *
+     * @return True or false.
+     */
+    boolean canRunConcurrently(PipelineModule<T> module) {
+        return false;
+    }
+
+    /**
+     * Performs a task by running the given modules concurrently, one thread
+     * per module, and waiting for all of them to complete.
+     *
+     * @param concurrentModules The modules.
+     * @param task              The task.
+     *
+     * @return A list of ingest module processing errors, possibly empty.
+     */
+    private List<IngestModuleError> performTaskConcurrently(List<PipelineModule<T>> concurrentModules, T task) {
+        List<IngestModuleError> errors = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.ConcurrentLinkedDeque<PipelineModule<T>> runningModules = new java.util.concurrent.ConcurrentLinkedDeque<>();
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(concurrentModules.size(),
+                new com.google.common.util.concurrent.ThreadFactoryBuilder().setNameFormat("IM-data-source-module-%d").build());
+        List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+        try {
+            for (PipelineModule<T> module : concurrentModules) {
+                futures.add(pool.submit(() -> {
+                    if (ingestJobExecutor.isCancelled()) {
+                        return;
+                    }
+                    runningModules.add(module);
+                    currentModule = runningModules.peekFirst();
+                    module.setProcessingStartTime();
+                    long startMillis = System.currentTimeMillis();
+                    try {
+                        module.process(ingestJobExecutor, task);
+                    } catch (Throwable ex) {  // Catch-all exception firewall
+                        errors.add(new IngestModuleError(module.getDisplayName(), ex));
+                    } finally {
+                        runningModules.remove(module);
+                        currentModule = runningModules.peekFirst();
+                        logger.log(Level.INFO, String.format("%s ran for %.1f s (concurrently)", module.getDisplayName(), (System.currentTimeMillis() - startMillis) / 1000.0)); //NON-NLS
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<?> future : futures) {
+                try {
+                    future.get();
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    errors.add(new IngestModuleError("Ingest Task Pipeline", ex)); //NON-NLS
+                }
+            }
+        } catch (InterruptedException ex) {
+            futures.forEach(future -> future.cancel(true));
+            Thread.currentThread().interrupt();
+        } finally {
+            pool.shutdown();
+        }
+        currentModule = null;
+        return new ArrayList<>(errors);
     }
 
     /**

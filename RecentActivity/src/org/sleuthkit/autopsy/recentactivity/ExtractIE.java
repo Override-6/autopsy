@@ -70,6 +70,10 @@ class ExtractIE extends Extract {
     private final String JAVA_PATH;
     private static final String RESOURCE_URL_PREFIX = "res://";
     private static final SimpleDateFormat dateFormatter = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'");
+    static {
+        // The pattern ends with a literal Z (UTC); parse it as UTC.
+        dateFormatter.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+    }
     private Content dataSource;
     private final IngestJobContext context;
 

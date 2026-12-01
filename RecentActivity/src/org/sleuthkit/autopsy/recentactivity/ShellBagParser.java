@@ -45,6 +45,12 @@ class ShellBagParser {
     private static final SimpleDateFormat DATE_TIME_FORMATTER = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
     // Last Write date\time format from itempos plugin
     private static final SimpleDateFormat DATE_TIME_FORMATTER2 = new SimpleDateFormat("EEE MMM dd HH:mm:ss yyyyy", Locale.getDefault());
+    static {
+        // RegRipper reports times in UTC; parse them as UTC rather than in the
+        // time zone of the machine running the analysis.
+        DATE_TIME_FORMATTER.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+        DATE_TIME_FORMATTER2.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+    }
 
     private ShellBagParser() {
     }

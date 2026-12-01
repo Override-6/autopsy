@@ -879,6 +879,12 @@ public class Server {
 
             //if still running, forcefully stop it
             if (curSolrProcess != null) {
+                /*
+                 * The Solr process is started through a script; destroying
+                 * the script process alone leaves the Solr JVM it launched
+                 * running after Autopsy exits. Stop its descendants too.
+                 */
+                curSolrProcess.toHandle().descendants().forEach(ProcessHandle::destroy);
                 curSolrProcess.destroy();
                 curSolrProcess = null;
             }

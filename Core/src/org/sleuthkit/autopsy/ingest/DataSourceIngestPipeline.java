@@ -62,6 +62,38 @@ final class DataSourceIngestPipeline extends IngestPipeline<DataSourceIngestTask
     void prepareForTask(DataSourceIngestTask task) {
     }
 
+    /**
+     * Data source level modules are run concurrently: each of them typically
+     * runs for minutes over the same data source, and running them one after
+     * the other made the data source level pipeline the critical path of
+     * ingest. Can be disabled with -Dautopsy.ingest.sequentialDataSourceModules=true.
+     */
+    @Override
+    boolean runsModulesConcurrently() {
+        return !Boolean.getBoolean("autopsy.ingest.sequentialDataSourceModules");
+    }
+
+    /**
+     * The Autopsy data source level modules are independent of each other;
+     * third party (including Jython) modules may depend on the results of
+     * the modules before them in the pipeline, so they are run sequentially,
+     * after the concurrent ones.
+     */
+    @Override
+    boolean canRunConcurrently(IngestPipeline.PipelineModule<DataSourceIngestTask> module) {
+        String className = module.getClassName();
+        return (className != null
+                && (className.startsWith("org.sleuthkit.autopsy.") || className.startsWith("com.basistech.")))
+                || INDEPENDENT_INTERNAL_PYTHON_MODULES.contains(module.getDisplayName());
+    }
+
+    /*
+     * Display names of the data source level modules that ship with Autopsy
+     * as (Jython) Python modules and do not depend on other modules.
+     */
+    private static final java.util.Set<String> INDEPENDENT_INTERNAL_PYTHON_MODULES = java.util.Set.of(
+            "Android Analyzer");
+
     @Override
     void cleanUpAfterTask(DataSourceIngestTask task) {
         ingestManager.setIngestTaskProgressCompleted(task);

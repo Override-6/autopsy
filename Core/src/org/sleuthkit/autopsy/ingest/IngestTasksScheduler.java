@@ -18,6 +18,7 @@
  */
 package org.sleuthkit.autopsy.ingest;
 
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -31,7 +32,9 @@ import java.util.TreeSet;
 import java.util.concurrent.BlockingDeque;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingDeque;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -78,16 +81,18 @@ final class IngestTasksScheduler {
      * threads almost never find the queue empty while a directory is being
      * expanded.
      */
-    private static final int FILE_QUEUE_LOW_WATERMARK_PER_THREAD = 4;
-    private static final int FILE_QUEUE_HIGH_WATERMARK_PER_THREAD = 16;
+    private static final int FILE_QUEUE_LOW_WATERMARK_PER_THREAD = 8;
+    private static final int FILE_QUEUE_HIGH_WATERMARK_PER_THREAD = 32;
 
     /*
-     * Only one thread at a time expands upstream file tasks (which requires
-     * case database queries). The expansion is done WITHOUT holding the
-     * scheduler's monitor, so other ingest threads can keep taking, completing
-     * and scheduling tasks while it runs.
+     * Dedicated threads that expand upstream file tasks (which requires case
+     * database queries) concurrently, WITHOUT holding the scheduler's monitor.
+     * The pool is bounded by the number of active feeders and its threads exit
+     * when idle.
      */
-    private final AtomicBoolean fileQueueRefillInProgress = new AtomicBoolean(false);
+    private final AtomicInteger activeFeeders = new AtomicInteger(0);
+    private final ExecutorService feederExecutor = Executors.newCachedThreadPool(
+            new ThreadFactoryBuilder().setNameFormat("IM-file-task-feeder-%d").setDaemon(true).build()); //NON-NLS
 
     /*
      * The number of outstanding (scheduled but not yet completed or discarded)
@@ -242,7 +247,7 @@ final class IngestTasksScheduler {
          * The caller is responsible for checking for job/tier completion (this
          * method is called while the ingest job executor is starting a tier).
          */
-        refillFileIngestTasksQueue(false);
+        refillFileIngestTasksQueue();
     }
 
     /**
@@ -274,7 +279,7 @@ final class IngestTasksScheduler {
             }
             adjustOutstandingTasks(executor.getIngestJobId(), fileIds.size());
         }
-        refillFileIngestTasksQueue(false);
+        refillFileIngestTasksQueue();
     }
 
     /**
@@ -453,7 +458,7 @@ final class IngestTasksScheduler {
     void notifyTaskCompleted(FileIngestTask task) {
         fileIngestTasksQueue.taskCompleted(task);
         adjustOutstandingTasks(task.getIngestJobExecutor().getIngestJobId(), -1);
-        refillFileIngestTasksQueue(true);
+        refillFileIngestTasksQueue();
     }
 
     /**
@@ -586,92 +591,114 @@ final class IngestTasksScheduler {
     }
 
     /**
-     * Refills the file ingest tasks queue consumed by the ingest manager's file
-     * ingest threads with tasks from the upstream file task scheduling queues
-     * (streamed and batch). Files from the streamed file ingest tasks queue are
-     * prioritized. Applies the file filter for the ingest job.
+     * Requests that the file ingest tasks queue consumed by the ingest
+     * manager's file ingest threads be refilled with tasks from the upstream
+     * file task scheduling queues (streamed and batch). Returns immediately.
      *
-     * Refilling starts when the queue drops below a low watermark and stops at
-     * a high watermark (both proportional to the number of file ingest
-     * threads). Only one thread refills at a time and the case database
-     * queries needed to expand directories are done without holding the
-     * scheduler's monitor, so the other file ingest threads keep working from
-     * the buffered tasks while a refill is in progress.
+     * The refilling is done by a small pool of dedicated feeder threads, which
+     * expand directories (this requires case database queries) concurrently
+     * and without holding the scheduler's monitor, so the file ingest threads
+     * only analyze files. A file system with many small directories otherwise
+     * starves the file ingest threads: a single thread expanding one directory
+     * at a time cannot keep many of them supplied.
      *
-     * @param checkForDrainedJobs Whether to ask the ingest job executor of any
-     *                            job whose outstanding tasks were exhausted by
-     *                            the refill to check for tier completion.
-     *                            Must be false when called while the executor
-     *                            is itself starting a tier.
+     * Feeders run while the queue is below a high watermark and are started
+     * when it is below a low watermark (both proportional to the number of
+     * file ingest threads).
      */
-    private void refillFileIngestTasksQueue(boolean checkForDrainedJobs) {
+    private void refillFileIngestTasksQueue() {
         final int numberOfThreads = Math.max(1, IngestManager.getInstance().getNumberOfFileIngestThreads());
         final int lowWatermark = numberOfThreads * FILE_QUEUE_LOW_WATERMARK_PER_THREAD;
-        final int highWatermark = numberOfThreads * FILE_QUEUE_HIGH_WATERMARK_PER_THREAD;
+        final int queueSize = fileIngestTasksQueue.size();
+        if (queueSize >= lowWatermark || !hasUpstreamFileTasks()) {
+            return;
+        }
+        /*
+         * The number of feeders follows demand: the emptier the queue, the
+         * more feeders may run, up to one per available processor when the
+         * file ingest threads have nothing queued. Feeders exit once the queue
+         * reaches the high watermark, and the operating system shares the
+         * processors between them and the other busy threads.
+         */
+        final double shortage = (double) (lowWatermark - queueSize) / lowWatermark;
+        final int allowedFeeders = Math.max(1, (int) Math.ceil(Runtime.getRuntime().availableProcessors() * shortage));
+        int feeders;
         do {
-            if (fileIngestTasksQueue.size() >= lowWatermark) {
+            feeders = activeFeeders.get();
+            if (feeders >= allowedFeeders) {
                 return;
             }
-            if (!fileQueueRefillInProgress.compareAndSet(false, true)) {
-                /*
-                 * Another thread is refilling. It re-checks the upstream
-                 * queues after it is done, so no refill request is lost.
-                 */
-                return;
-            }
-            List<Runnable> drainedJobChecks = new ArrayList<>();
-            try {
-                while (fileIngestTasksQueue.size() < highWatermark) {
-                    FileIngestTask nextTask;
-                    boolean isStreamedTask;
-                    synchronized (this) {
-                        nextTask = streamedFileIngestTasksQueue.poll();
-                        isStreamedTask = (nextTask != null);
-                        if (nextTask == null) {
-                            if (batchedFileIngestTasksQueue.isEmpty()) {
-                                final FileIngestTask topLevelTask = topLevelFileIngestTasksQueue.pollFirst();
-                                if (topLevelTask != null) {
-                                    batchedFileIngestTasksQueue.addLast(topLevelTask);
-                                }
-                            }
-                            nextTask = batchedFileIngestTasksQueue.pollFirst();
-                        }
-                    }
-                    if (nextTask == null) {
-                        break;
-                    }
+        } while (!activeFeeders.compareAndSet(feeders, feeders + 1));
+        feederExecutor.execute(() -> feedFileIngestTasksQueue(numberOfThreads));
+    }
 
-                    final IngestJobExecutor executor = nextTask.getIngestJobExecutor();
-                    final int moduleTier = executor.getCurrentModuleTierIndex();
+    /**
+     * Moves tasks from the upstream file task scheduling queues into the file
+     * ingest tasks queue until it reaches the high watermark or there are no
+     * more upstream tasks. Files from the streamed file ingest tasks queue are
+     * prioritized. Runs in a feeder thread.
+     *
+     * @param numberOfThreads The number of file ingest threads.
+     */
+    private void feedFileIngestTasksQueue(int numberOfThreads) {
+        try {
+            while (fileIngestTasksQueue.size() < numberOfThreads * FILE_QUEUE_HIGH_WATERMARK_PER_THREAD) {
+                FileIngestTask nextTask;
+                boolean isStreamedTask;
+                synchronized (this) {
+                    nextTask = streamedFileIngestTasksQueue.poll();
+                    isStreamedTask = (nextTask != null);
+                    if (nextTask == null) {
+                        if (batchedFileIngestTasksQueue.isEmpty()) {
+                            final FileIngestTask topLevelTask = topLevelFileIngestTasksQueue.pollFirst();
+                            if (topLevelTask != null) {
+                                batchedFileIngestTasksQueue.addLast(topLevelTask);
+                            }
+                        }
+                        nextTask = batchedFileIngestTasksQueue.pollFirst();
+                    }
+                }
+                if (nextTask == null) {
+                    /*
+                     * Another feeder may still be expanding a directory; it
+                     * requests more feeders when it adds directories to the
+                     * upstream queue.
+                     */
+                    break;
+                }
+
+                final IngestJobExecutor executor = nextTask.getIngestJobExecutor();
+                final int moduleTier = executor.getCurrentModuleTierIndex();
+                try {
                     if (isStreamedTask) {
                         moveStreamedTaskToFileQueue(nextTask);
                     } else {
                         expandBatchedTask(nextTask);
                     }
-
-                    /*
-                     * If the processing of the task just completed the job's
-                     * outstanding work (e.g., the last task was filtered out),
-                     * no ingest thread will see a task completion for the job,
-                     * so the job executor needs to be told to check for tier
-                     * completion. This is deferred until the refill guard is
-                     * released.
-                     */
-                    if (checkForDrainedJobs && currentTasksAreCompleted(executor.getIngestJobId())) {
-                        drainedJobChecks.add(() -> executor.checkForTierCompletedAfterScheduling(moduleTier));
-                    }
+                } catch (RuntimeException ex) {
+                    logger.log(Level.SEVERE, String.format("Error scheduling file ingest tasks (file object ID = %d)", nextTask.getFileId()), ex); //NON-NLS
+                    adjustOutstandingTasks(executor.getIngestJobId(), -1);
                 }
-            } catch (InterruptedException ex) {
-                IngestTasksScheduler.logger.log(Level.INFO, "Ingest tasks scheduler interrupted while blocked adding a task to the file level ingest task queue", ex);
-                Thread.currentThread().interrupt();
-                return;
-            } finally {
-                fileQueueRefillInProgress.set(false);
+
+                /*
+                 * If the processing of the task just completed the job's
+                 * outstanding work (e.g., the last task was filtered out), no
+                 * ingest thread will see a task completion for the job, so the
+                 * job executor needs to be told to check for tier completion.
+                 */
+                if (currentTasksAreCompleted(executor.getIngestJobId())) {
+                    executor.checkForTierCompletedAfterScheduling(moduleTier);
+                }
             }
-            for (Runnable check : drainedJobChecks) {
-                check.run();
-            }
-        } while (fileIngestTasksQueue.size() < lowWatermark && hasUpstreamFileTasks());
+        } catch (InterruptedException ex) {
+            IngestTasksScheduler.logger.log(Level.INFO, "Ingest tasks scheduler interrupted while blocked adding a task to the file level ingest task queue", ex);
+            Thread.currentThread().interrupt();
+            return;
+        } finally {
+            activeFeeders.decrementAndGet();
+        }
+        // Do not lose a refill request made while this feeder was finishing.
+        refillFileIngestTasksQueue();
     }
 
     /**
@@ -763,6 +790,8 @@ final class IngestTasksScheduler {
             synchronized (this) {
                 batchedFileIngestTasksQueue.addAll(tasksForBatchQueue);
             }
+            // There is more to expand; get more feeders working if needed.
+            refillFileIngestTasksQueue();
         }
         for (int i = 0; i < tasksForFileQueue.size(); i++) {
             try {
