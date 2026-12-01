@@ -327,6 +327,36 @@ threads are left over and that memory stays within the limit (22 checks).
 **What is left.** Ingest now ends when the file analysis ends, not when the
 integrity check ends.
 
+## 13. Tika matched the same bytes twice
+
+**Problem.** The file type detector asks Tika twice about a file whose type it
+found in the content: once for the content alone and, if there is a type, once
+with the file name as a hint. Both questions evaluated all of Tika's byte
+patterns on the same bytes. In a recording, Tika's pattern matching was most of
+the file type detection, which was 72% of the Java CPU samples, and the second
+question about a quarter of all samples.
+
+**Change.** In the chain of Tika's detectors, the one that evaluates the
+patterns is replaced by a copy that remembers, for each thread, the answer for
+the last bytes it was given. The copy follows the steps of `MimeTypes.detect()`
+in Tika 3.0.0 (the class is final, so it cannot be overridden) and uses
+reflection for the two package private methods that evaluate the patterns. If
+that does not work, the standard Tika is used. The class is tied to Tika 3.0.0.
+The detection itself, its rules and their order are unchanged.
+
+**Checked.** Standard Tika and this one gave the same two answers for each of
+30,000 files (programs, libraries, pictures, documents, archives; 71 types).
+In a complete run, all 564,711 files that have a type got the same type as
+before. On 10,000 of those files, with the order of the two alternating, the new
+detection took 71% of the time.
+
+**Measured.** The file type module's time, summed over threads, fell from 682 s
+to 528 s. The run did not get shorter: 283 s before and 291 s after, one run
+each, on a machine without other load. During about 140 s of ingest all
+processors were above 85%, and that phase was no shorter. Why is not explained
+yet. The last part of ingest was found to be the registry analysis of Recent
+Activity (the next section).
+
 ## Known issues
 
 - Module run times of data source modules that run at the same time can be
