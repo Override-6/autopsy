@@ -381,12 +381,19 @@ the parallel start; 267 s with the higher priority too. The registry analysis to
 193, 182 and 162 s. The case contents are the same each time (compared record by
 record, ignoring thumbnail times and ID numbers).
 
-**Not done.** RegRipper's full run for SOFTWARE is mostly two plugins (`tasks` and
-`comautoapproval`, about 24 s each). Running the plugins as separate processes,
-four at a time, took 43 s instead of 66 s on a quiet machine and gave the same
-text, apart from two places in which a plugin prints a changing number (two plain
-runs differ there too). It was not built: it would add complexity for about 30 to
-40 s, and the tool and its plugins are unchanged.
+**Tried and reverted.** RegRipper's full run for SOFTWARE is mostly two plugins
+(`tasks` and `comautoapproval`, about 24 s each). The plugins of a profile were run
+as separate processes, four at a time, and their output put together in the order
+of the profile with the separator line RegRipper prints. On a quiet machine this took
+43 s instead of 66 s, and in a complete run the registry analysis took 115 s instead
+of 150 s. The text is the same as that of a profile run in one process, apart from
+a plugin that prints a changing number in two places (two plain runs differ there
+too). But the complete run was not shorter (266 s against 249 s, one run each): the
+end of ingest was then set by the Chromium and Prefetch analyzers of Recent
+Activity, which took 144 s each, 15 s more than before, while the 150 extra
+processes took processor time from them. It was reverted. Recent Activity's three
+longest extractors all take 130 to 150 s while the processors are busy, so shortening
+one of them does not shorten ingest.
 
 ## 15. Two waits before ingest
 
