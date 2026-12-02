@@ -350,9 +350,11 @@ final class InlineSearcher {
         try {
             String content = text;
             Matcher hitMatcher = pattern.matcher(content);
+            // The default expressions are only run where a match can start.
+            FastRegexSearch.Kind patternKind = FastRegexSearch.kindOf(pattern);
             int offset = 0;
 
-            while (hitMatcher.find(offset)) {
+            while (FastRegexSearch.find(hitMatcher, patternKind, content, offset)) {
 
                 String hit = hitMatcher.group().toLowerCase();
 
