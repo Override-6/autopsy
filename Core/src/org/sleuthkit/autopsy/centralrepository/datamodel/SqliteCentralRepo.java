@@ -690,6 +690,20 @@ final class SqliteCentralRepo extends RdbmsCentralRepo {
     }
 
     /**
+     * Writes some of the pending instances, holding the repository only for
+     * that.
+     */
+    @Override
+    protected int commitPendingBulk(int maxRows) throws CentralRepoException {
+        try {
+            acquireExclusiveLock();
+            return super.commitPendingBulk(maxRows);
+        } finally {
+            releaseExclusiveLock();
+        }
+    }
+
+    /**
      * Executes a bulk insert of the cases
      */
     @Override

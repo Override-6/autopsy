@@ -205,6 +205,23 @@ public class ImageUtils {
         return DEFAULT_THUMBNAIL;
     }
 
+    /*
+     * The extensions of the images and videos that have a thumbnail. Made once:
+     * it was made again for each file that was asked about, which is one for
+     * each of the files of a view of thumbnails.
+     */
+    private static volatile List<String> supportedMediaExtensions;
+
+    private static List<String> getSupportedMediaExtensions() {
+        List<String> extensions = supportedMediaExtensions;
+        if (extensions == null) {
+            extensions = new ArrayList<>(SUPPORTED_IMAGE_EXTENSIONS);
+            extensions.addAll(VideoUtils.getSupportedVideoExtensions());
+            supportedMediaExtensions = Collections.unmodifiableList(extensions);
+        }
+        return extensions;
+    }
+
     /**
      * Can a thumbnail be generated for the content?
      *
@@ -228,9 +245,7 @@ public class ImageUtils {
          * first see if the file extension is in the set of supported media file
          * extensions.
          */
-        List<String> supportedExtensions = new ArrayList<>(SUPPORTED_IMAGE_EXTENSIONS);
-        supportedExtensions.addAll(VideoUtils.getSupportedVideoExtensions());
-        if (isSupportedMediaExtension(file, supportedExtensions)) {
+        if (isSupportedMediaExtension(file, getSupportedMediaExtensions())) {
             return true;
         }
 
@@ -622,8 +637,21 @@ public class ImageUtils {
      * @see PropertyExtractor
      * @see #getImageHeight(org.sleuthkit.datamodel.AbstractFile)
      */
+    /**
+     * The stream of the picture of a file. The picture of a HEIC/HEIF file is
+     * its JPEG version, which is made by another thread when it is first
+     * needed (see HeicPreview), and this fails at once for a user interface
+     * thread that asks before it is made.
+     */
+    private static InputStream openImageContent(AbstractFile file) throws IOException {
+        if (HeicPreview.isHeic(file)) {
+            return new BufferedInputStream(new java.io.FileInputStream(HeicPreview.get(file)));
+        }
+        return getBufferedReadContentStream(file);
+    }
+
     private static <T> T getImageProperty(AbstractFile file, final String errorTemplate, PropertyExtractor<T> propertyExtractor) throws IOException {
-        try (InputStream inputStream = getBufferedReadContentStream(file);
+        try (InputStream inputStream = openImageContent(file);
                 ImageInputStream input = ImageIO.createImageInputStream(inputStream)) {
             if (input == null) {
                 IIOException iioException = new IIOException("Could not create ImageInputStream.");

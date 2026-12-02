@@ -52,7 +52,34 @@ class LanguageDetector {
         }
     }
 
+    /**
+     * Whether the text has a character of a script that Japanese is written
+     * in: hiragana, katakana (also half width) or han ideographs (which Chinese
+     * has too, so that is not left out). Japanese is the only language that is
+     * detected, and text without any of these characters is not detected as
+     * Japanese, so the detection, which costs more than the rest of the
+     * analysis of a small text, is not done for it.
+     */
+    static boolean hasJapaneseScript(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if ((c >= 0x3040 && c <= 0x30FF) // hiragana, katakana
+                    || (c >= 0x31F0 && c <= 0x31FF) // katakana phonetic extensions
+                    || (c >= 0x3400 && c <= 0x4DBF) // han, extension A
+                    || (c >= 0x4E00 && c <= 0x9FFF) // han
+                    || (c >= 0xF900 && c <= 0xFAFF) // han compatibility
+                    || (c >= 0xFF66 && c <= 0xFF9F) // half width katakana
+                    || (c >= 0xD840 && c <= 0xD87F)) { // high surrogates of han extensions B and up
+                return true;
+            }
+        }
+        return false;
+    }
+
     Optional<Language> detect(String text) {
+        if (!hasJapaneseScript(text)) {
+            return Optional.empty();
+        }
         TextObject textObject = textObjectFactory.forText(text);
         Optional<LdLocale> localeOpt = impl.detect(textObject).transform(Optional::of).or(Optional.empty());
         return localeOpt.map(LdLocale::getLanguage).flatMap(Language::fromValue);

@@ -41,6 +41,8 @@ import org.sleuthkit.datamodel.TskCoreException;
 final class FindingsSaver {
 
     private static final Logger logger = Logger.getLogger(FindingsSaver.class.getName());
+    private static final int FILES_PER_TRANSACTION = 250;
+    private static final int RESULTS_PER_TRANSACTION = 100;
 
     private final SleuthkitCase caseDb;
 
@@ -77,24 +79,32 @@ final class FindingsSaver {
     }
 
     /**
-     * Saves the changed properties of the files, in one transaction.
+     * Saves the changed properties of the files, a few hundred in each transaction.
      */
     void saveFiles(List<FileFindings> batch) throws TskCoreException {
-        CaseDbTransaction transaction = caseDb.beginTransaction();
-        try {
-            for (FileFindings findings : batch) {
-                findings.getFile().save(transaction);
+        /*
+         * In transactions of a few hundred files, and not one for all: the case
+         * database has one writer, and the threads that analyze files wait for
+         * it while a transaction is open. In turns they get theirs between
+         * the transactions of this thread, and not after all of them.
+         */
+        for (int start = 0; start < batch.size(); start += FILES_PER_TRANSACTION) {
+            CaseDbTransaction transaction = caseDb.beginTransaction();
+            try {
+                for (FileFindings findings : batch.subList(start, Math.min(batch.size(), start + FILES_PER_TRANSACTION))) {
+                    findings.getFile().save(transaction);
+                }
+                transaction.commit();
+                transaction = null;
+            } finally {
+                rollBack(transaction);
             }
-            transaction.commit();
-            transaction = null;
-        } finally {
-            rollBack(transaction);
         }
     }
 
     /**
      * Saves the artifacts of the files, that is their analysis results and data
-     * artifacts, in one transaction. If that fails, they are saved one at a
+     * artifacts, a hundred or so in each transaction. If one fails, they are saved one at a
      * time, so that a bad one does not lose the others.
      *
      * @return The results that were created.
@@ -106,20 +116,25 @@ final class FindingsSaver {
         if (pending.isEmpty()) {
             return new ArrayList<>();
         }
-        try {
-            return insert(pending);
-        } catch (TskCoreException | Blackboard.BlackboardException | RuntimeException ex) {
-            logger.log(Level.WARNING, String.format("Failed to save %d artifacts together, saving them one at a time", pending.size()), ex); //NON-NLS
-        }
         List<SavedResult> saved = new ArrayList<>();
         Exception failure = null;
-        for (PendingResult result : pending) {
+        // In transactions of a hundred or so, for the reason that the files are saved in turns (see saveFiles).
+        for (int start = 0; start < pending.size(); start += RESULTS_PER_TRANSACTION) {
+            List<PendingResult> chunk = pending.subList(start, Math.min(pending.size(), start + RESULTS_PER_TRANSACTION));
             try {
-                saved.addAll(insert(Collections.singletonList(result)));
+                saved.addAll(insert(chunk));
+                continue;
             } catch (TskCoreException | Blackboard.BlackboardException | RuntimeException ex) {
-                logger.log(Level.SEVERE, String.format("Failed to save a %s artifact of object %d", //NON-NLS
-                        result.draft.getType().getTypeName(), result.target().getId()), ex);
-                failure = ex;
+                logger.log(Level.WARNING, String.format("Failed to save %d artifacts together, saving them one at a time", chunk.size()), ex); //NON-NLS
+            }
+            for (PendingResult result : chunk) {
+                try {
+                    saved.addAll(insert(Collections.singletonList(result)));
+                } catch (TskCoreException | Blackboard.BlackboardException | RuntimeException ex) {
+                    logger.log(Level.SEVERE, String.format("Failed to save a %s artifact of object %d", //NON-NLS
+                            result.draft.getType().getTypeName(), result.target().getId()), ex);
+                    failure = ex;
+                }
             }
         }
         if (saved.isEmpty() && failure != null) {

@@ -77,8 +77,21 @@ abstract class RdbmsCentralRepo implements CentralRepository {
     protected int bulkArtifactsThreshold;
     private final Map<String, Collection<CorrelationAttributeInstance>> bulkArtifacts;
     private final Object bulkWriteLock = new Object();
-    private static final int MAX_PENDING_BATCHES = 10;
-    private final java.util.concurrent.atomic.AtomicBoolean bulkCommitStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
+    /*
+     * The threads that analyze files do not write batches themselves: one
+     * thread of their own does, and they wait for it only if this many batches
+     * are pending (and for no longer than MAX_WRITER_WAIT_MS), so that memory
+     * does not grow without bound.
+     */
+    private static final int MAX_PENDING_BATCHES = 200;
+    private static final long MAX_WRITER_WAIT_MS = 30_000;
+    private static final int BULK_WRITE_TURN = 2_000;
+    private final java.util.concurrent.atomic.AtomicBoolean bulkWriteScheduled = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.ExecutorService bulkWriter = java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "central-repo-bulk-writer"); //NON-NLS
+        thread.setDaemon(true);
+        return thread;
+    });
     private static final int CASE_CACHE_TIMEOUT = 5;
     private static final int DATA_SOURCE_CACHE_TIMEOUT = 5;
     private static final int ACCOUNTS_CACHE_TIMEOUT = 5;
@@ -1655,20 +1668,74 @@ abstract class RdbmsCentralRepo implements CentralRepository {
         }
 
         /*
-         * One thread writes the batch while the others keep adding to the next
-         * one. The count stays at the threshold until the writer has taken the
-         * batch, which can need a lock, so the others must not all try to
-         * write it. They only wait too if writing falls far behind.
+         * A thread of its own writes the batches while the threads that
+         * analyze files keep adding to the next one. Those wait only if
+         * writing falls far behind.
          */
+        if (thresholdReached) {
+            scheduleBulkWrite();
+        }
         if (wellOverThreshold) {
-            commitAttributeInstancesBulk();
-        } else if (thresholdReached && bulkCommitStarted.compareAndSet(false, true)) {
+            waitForBulkWriter();
+        }
+    }
+
+    private int pendingBulkCount() {
+        synchronized (bulkArtifacts) {
+            return bulkArtifactsCount;
+        }
+    }
+
+    /**
+     * Has the writer thread write what is pending, unless it is about to.
+     */
+    private void scheduleBulkWrite() {
+        if (!bulkWriteScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        bulkWriter.execute(() -> {
             try {
-                commitAttributeInstancesBulk();
+                // Written in turns of a few thousand instances, each in one
+                // transaction and holding the repository for itself, so that
+                // the threads that read it get theirs between the turns.
+                int taken;
+                do {
+                    taken = commitPendingBulk(BULK_WRITE_TURN);
+                } while (taken > 0 && pendingBulkCount() >= bulkArtifactsThreshold);
+            } catch (CentralRepoException ex) {
+                logger.log(Level.SEVERE, "Error writing a batch of correlation attributes to the central repository, it is written again with the next", ex); //NON-NLS
             } finally {
-                bulkCommitStarted.set(false);
+                bulkWriteScheduled.set(false);
+                synchronized (bulkArtifacts) {
+                    bulkArtifacts.notifyAll();
+                }
+            }
+            if (pendingBulkCount() >= bulkArtifactsThreshold) {
+                scheduleBulkWrite();
+            }
+        });
+    }
+
+    /**
+     * Waits for the writer thread to catch up. If it does not in time, the
+     * calling thread writes, as it did before there was a writer thread.
+     */
+    private void waitForBulkWriter() throws CentralRepoException {
+        long deadline = System.currentTimeMillis() + MAX_WRITER_WAIT_MS;
+        synchronized (bulkArtifacts) {
+            while (bulkArtifactsCount >= bulkArtifactsThreshold * MAX_PENDING_BATCHES && System.currentTimeMillis() < deadline) {
+                try {
+                    bulkArtifacts.wait(200);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (bulkArtifactsCount < bulkArtifactsThreshold * MAX_PENDING_BATCHES) {
+                return;
             }
         }
+        commitAttributeInstancesBulk();
     }
 
     /**
@@ -1684,28 +1751,57 @@ abstract class RdbmsCentralRepo implements CentralRepository {
      */
     @Override
     public void commitAttributeInstancesBulk() throws CentralRepoException {
+        commitPendingBulk(Integer.MAX_VALUE);
+    }
+
+    /**
+     * Writes at most the given number of the pending instances. A writer that
+     * does that in turns, and not all of them at once, leaves the repository
+     * to the threads that read it between the turns.
+     *
+     * @param maxRows The most instances to write.
+     *
+     * @return How many instances were taken to be written, 0 if none were
+     *         pending.
+     */
+    protected int commitPendingBulk(int maxRows) throws CentralRepoException {
         /*
          * Take the pending instances while holding the lock that guards adding
          * to the batch, then write them holding only the (separate) write
          * lock, which serializes the batch inserts.
          */
         Map<String, Collection<CorrelationAttributeInstance>> pendingArtifacts = new HashMap<>();
+        int taken = 0;
         synchronized (bulkArtifacts) {
             if (bulkArtifactsCount == 0) {
-                return;
+                return 0;
             }
             for (Map.Entry<String, Collection<CorrelationAttributeInstance>> entry : bulkArtifacts.entrySet()) {
-                if (!entry.getValue().isEmpty()) {
-                    pendingArtifacts.put(entry.getKey(), new ArrayList<>(entry.getValue()));
-                    entry.getValue().clear();
+                Collection<CorrelationAttributeInstance> instances = entry.getValue();
+                if (instances.isEmpty() || taken >= maxRows) {
+                    continue;
+                }
+                if (instances.size() <= maxRows - taken) {
+                    pendingArtifacts.put(entry.getKey(), new ArrayList<>(instances));
+                    taken += instances.size();
+                    instances.clear();
+                } else {
+                    List<CorrelationAttributeInstance> all = new ArrayList<>(instances);
+                    int room = maxRows - taken;
+                    pendingArtifacts.put(entry.getKey(), new ArrayList<>(all.subList(0, room)));
+                    instances.clear();
+                    instances.addAll(all.subList(room, all.size()));
+                    taken += room;
                 }
             }
-            bulkArtifactsCount = 0;
+            bulkArtifactsCount -= taken;
+            bulkArtifacts.notifyAll();
         }
 
         synchronized (bulkWriteLock) {
             writeAttributeInstancesBulk(pendingArtifacts);
         }
+        return taken;
     }
 
     /**
@@ -1741,7 +1837,14 @@ abstract class RdbmsCentralRepo implements CentralRepository {
                     CentralRepoDbUtil.closeStatement(bulkPs);
                     bulkPs = conn.prepareStatement(sql);
 
-                    Collection<CorrelationAttributeInstance> eamArtifacts = pendingArtifacts.get(tableName);
+                    /*
+                     * Sorted by value, the inserts of a batch go to nearby
+                     * places of the indexes of the table, and not each to a
+                     * place of its own. Instances of equal values keep their
+                     * order, so which one of equal rows is kept does not change.
+                     */
+                    List<CorrelationAttributeInstance> eamArtifacts = new ArrayList<>(pendingArtifacts.get(tableName));
+                    eamArtifacts.sort(java.util.Comparator.comparing(CorrelationAttributeInstance::getCorrelationValue, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())));
                     for (CorrelationAttributeInstance eamArtifact : eamArtifacts) {
 
                         if (!eamArtifact.getCorrelationValue().isEmpty()) {

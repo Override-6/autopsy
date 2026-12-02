@@ -29,20 +29,23 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import javax.imageio.ImageIO;
 import javax.swing.SwingUtilities;
-import javax.swing.Timer;
 import org.apache.commons.lang3.StringUtils;
 import org.netbeans.api.progress.ProgressHandle;
 import org.netbeans.api.progress.ProgressHandleFactory;
@@ -76,13 +79,35 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
     private static final String CANCELLING_POSTIX = Bundle.ThumbnailViewChildren_progress_cancelling();
     
     private static Image waitingIcon;
-    private static final int WAIT_SPINNER_REFRESH_MILLIS = 100;
     
     static final int IMAGES_PER_PAGE = 200;
 
-    private final ExecutorService executor = Executors.newFixedThreadPool(3,
+    /*
+     * The thumbnails are made by as many threads as there are processors, up to
+     * 8 (an image is read and decoded for each). The one that was asked for
+     * last is made first: it is one of the part of the window that is visible
+     * now, when the user scrolls.
+     */
+    private static final int THUMBNAIL_THREADS = Math.max(3, Math.min(8, Runtime.getRuntime().availableProcessors()));
+    private final ExecutorService executor = new ThreadPoolExecutor(THUMBNAIL_THREADS, THUMBNAIL_THREADS, 0L, TimeUnit.MILLISECONDS,
+            new LinkedBlockingDeque<Runnable>() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public boolean offer(Runnable task) {
+                    return super.offerFirst(task);
+                }
+            },
             new ThreadFactoryBuilder().setNameFormat("Thumbnail-Loader-%d").build());
     private final List<ThumbnailViewNode.ThumbnailLoadTask> tasks = new ArrayList<>();
+
+    /*
+     * One progress handle for all of the thumbnails that are being made, and
+     * not one for each, which are hundreds for a page of thumbnails.
+     */
+    private final Object progressLock = new Object();
+    private int pendingThumbnails = 0;
+    private ProgressHandle thumbnailsProgress;
 
     private final Node parent;
     private final List<List<Node>> pages = new ArrayList<>();
@@ -185,9 +210,18 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
      * @return The comparator for the given criterion.
      */
     private Comparator<Node> getCriterionComparator(SortCriterion criterion) {
+        /*
+         * The sort compares each node many times, and reading a property of a
+         * node makes its property sheet, so each value is read only once.
+         */
+        final java.util.Map<Node, Comparable> values = new IdentityHashMap<>();
         @SuppressWarnings("unchecked")
-        Comparator<Node> c = Comparator.comparing(node -> getPropertyValue(node, criterion.getProperty()),
-                Comparator.nullsFirst(Comparator.naturalOrder()));// Null values go first, unless reversed below.
+        Comparator<Node> c = Comparator.comparing(node -> {
+            if (!values.containsKey(node)) {
+                values.put(node, getPropertyValue(node, criterion.getProperty()));
+            }
+            return values.get(node);
+        }, Comparator.nullsFirst(Comparator.naturalOrder()));// Null values go first, unless reversed below.
         switch (criterion.getSortOrder()) {
             case DESCENDING:
             case UNSORTED:
@@ -263,6 +297,35 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
         tasks.forEach(task -> task.cancel(Boolean.TRUE));
         executor.shutdownNow();
         tasks.clear();
+        resetThumbnailProgress();
+    }
+
+    private void thumbnailQueued() {
+        synchronized (progressLock) {
+            if (pendingThumbnails++ == 0) {
+                thumbnailsProgress = ProgressHandleFactory.createSystemHandle("Generating thumbnails"); //NON-NLS
+                thumbnailsProgress.setInitialDelay(500);
+                thumbnailsProgress.start();
+            }
+        }
+    }
+
+    private void thumbnailFinished() {
+        synchronized (progressLock) {
+            if (--pendingThumbnails <= 0) {
+                resetThumbnailProgress();
+            }
+        }
+    }
+
+    private void resetThumbnailProgress() {
+        synchronized (progressLock) {
+            pendingThumbnails = 0;
+            if (thumbnailsProgress != null) {
+                thumbnailsProgress.finish();
+                thumbnailsProgress = null;
+            }
+        }
     }
 
     private synchronized ThumbnailViewNode.ThumbnailLoadTask loadThumbnail(ThumbnailViewNode node) {
@@ -289,7 +352,6 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
         private final Content content;
 
         private ThumbnailLoadTask thumbTask;
-        private Timer waitSpinnerTimer;
 
         /**
          * The constructor
@@ -327,17 +389,8 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
                 thumbTask = loadThumbnail(ThumbnailViewNode.this);
 
             }
-            if (waitSpinnerTimer == null) {
-                /*
-                 * The waiting icon is a static image; this timer only needs
-                 * to repaint often enough for the thumbnail to appear promptly
-                 * once loaded. A 1 ms timer per thumbnail flooded the EDT with
-                 * thousands of icon change events per second.
-                 */
-                waitSpinnerTimer = new Timer(WAIT_SPINNER_REFRESH_MILLIS, actionEvent -> fireIconChange());
-                waitSpinnerTimer.start();
-            }
-            
+            // The waiting icon is a static image, and the icon is changed, which
+            // repaints it, when the thumbnail is made (see ThumbnailLoadTask.done).
             return getWaitingIcon();
         }
 
@@ -353,8 +406,6 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
 
         private class ThumbnailLoadTask extends FutureTask<Image> {
 
-            private final ProgressHandle progressHandle;
-            private final String progressText;
             private boolean cancelled = false;
 
             ThumbnailLoadTask() {
@@ -364,17 +415,12 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
                     }
                 });
                 //super(() -> ImageUtils.getThumbnail(content, thumbSize));
-                progressText = Bundle.ThumbnailViewNode_progressHandle_text(content.getName());
-
-                progressHandle = ProgressHandleFactory.createSystemHandle(progressText);
-                progressHandle.setInitialDelay(500);
-                progressHandle.start();
+                thumbnailQueued();
             }
 
             @Override
             synchronized public boolean cancel(boolean mayInterrupt) {
                 cancelled = true;
-                progressHandle.suspend(progressText + " " + CANCELLING_POSTIX);
                 return super.cancel(mayInterrupt);
             }
 
@@ -385,14 +431,8 @@ class ThumbnailViewChildren extends Children.Keys<Integer> {
 
             @Override
             synchronized protected void done() {
-                progressHandle.finish();
+                thumbnailFinished();
                 SwingUtilities.invokeLater(() -> {
-
-                    if (waitSpinnerTimer != null) {
-                        waitSpinnerTimer.stop();
-                        waitSpinnerTimer = null;
-                    }
-
                     try {
                         if (isCancelled() == false) {
                             thumbCache = new SoftReference<>(get());

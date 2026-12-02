@@ -59,7 +59,7 @@ import org.sleuthkit.autopsy.modules.pictureanalyzer.spi.PictureProcessor;
 import org.sleuthkit.datamodel.Score;
 
 /**
- * Extracts EXIF metadata from JPEG, TIFF, and WAV files. Currently only date,
+ * Extracts EXIF metadata from JPEG, TIFF, HEIC/HEIF, and WAV files. Currently only date,
  * latitude, longitude, altitude, device model, and device make are extracted.
  *
  * User content suspected artifacts are also created by this processor.
@@ -186,6 +186,9 @@ public class EXIFProcessor implements PictureProcessor {
                 add("audio/x-wav");
                 add("image/jpeg");
                 add("image/tiff");
+                // The metadata of HEIC/HEIF is in the file, and is read from it, without a JPEG made from it.
+                add("image/heic");
+                add("image/heif");
             }
         };
     }

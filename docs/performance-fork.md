@@ -591,3 +591,59 @@ per extractor have not been added.
   compiled classes, with unit tests for the new classes
   (`ProgressTextTest`, `FileResultsWriterTest`, `FastFileChooserUITest`); a
   complete clean build of the project has not been part of that.
+
+## 22. Findings of the analysis of a macOS image (December 2)
+
+A 47 GB macOS (APFS) image with 1.05 million files, analyzed with the default
+modules and with Keyword Search on, was used as the subject of a profile.
+Results are in CPU use and CPU seconds, as the computer was on battery for a
+part of the runs. The earlier 714,000 file Windows image took about 4 minutes
+with Keyword Search off; the same macOS image with Keyword Search off ran at
+about 3,100 files per second for the first 887,000 files, as fast. With
+Keyword Search on it was about 640 files per second.
+
+- **A module that cannot start no longer cancels the job.** The Cyber Triage
+  malware scanner threw at start up without a license, which cancelled the
+  whole ingest job and left the data source added with no analysis (only an
+  error dialog). It now switches itself off and warns, as it does when no
+  lookups remain.
+- **HEIC/HEIF pictures are not converted to JPEG during the analysis.** The
+  conversion was about a fifth of the CPU of the analysis of that image. The
+  EXIF of the pictures is read from the HEIC file (same date, GPS, altitude,
+  make and model on the 14 files with content that were compared; 0.18 s
+  instead of 18 s for them). A JPEG is made, by a thread of its own and never
+  by a user interface thread, when a viewer needs one (`HeicPreview`), and kept
+  in the cache folder of the case. The derived JPEG files are no longer added
+  to the case. Not tested in the interface yet.
+- **Central Repository.** The threads that analyze files wrote the batches of
+  correlation attributes themselves, and waited for the lock of the repository
+  while one of them wrote. A thread of its own writes, in turns of 2,000
+  instances sorted by value, releasing the repository between the turns.
+- **Case database.** `FindingsSaver` saved up to 5,000 files and 5,000 results
+  in one transaction; the analysis threads waited for the write lock during
+  that. It saves 250 files or 100 results per transaction.
+- **Keyword Search.** The language of the first chunk of each document was
+  detected, and only Japanese is ever used; text without hiragana, katakana or
+  han characters is no longer sent to the detector (same result on 3,010
+  generated texts and 484 real files). The encoding of a text file was found
+  twice, by the file type detector and by the text extractor; the last answer
+  of a thread is kept.
+- **Solr (not in this source tree).** With 20 threads sending documents, the
+  update requests of Solr took 4 to 10 s and its threads waited in
+  `IndexWriter.maybeMerge` while its merge threads were throttled. Turning the
+  update log off, the merge IO throttle off, allowing more merges, and a 6 GB
+  heap removed that wait in a run; the changes were made only in the copies of
+  the configuration of the computer and are not committed, as they change the
+  durability of the index (no transaction log) and need a decision.
+- **Progress bar.** The text under the analysis bar is now `1,234/1,040,585
+  files, about 4 min 12 s left` (the time left from the speed of the last
+  seconds), and no longer the name of a file. Not tested in the interface yet.
+- **Keyword Search is off by default** in the saved selection of the
+  wizard of the computer; it can be run later with Run Ingest Modules.
+- **Images view and Image tab.** Sorting reads the values once, up to 8
+  thumbnail threads with the most recent request first, one progress handle;
+  a new Image tab shows the picture of an image file. Not measured.
+
+A profile taken with thread dumps changes what it measures: eight copies of the
+capture script made the machine slow for a few minutes. Use Java Flight
+Recorder, one capture at a time.

@@ -81,6 +81,37 @@ public class EncodingUtils {
      * @return Detected encoding or UNKNOWN_CHARSET.
      */
     public static Charset getEncoding(AbstractFile file) throws TskCoreException, IOException {
+        /*
+         * The same file is often asked for twice in a row by the same thread:
+         * by the file type detector and then by the text extractor. The
+         * encoding of a file does not change, so the last answer is kept.
+         */
+        DetectedEncoding last = LAST_ENCODING.get();
+        if (last != null && last.fileObjectId == file.getId() && last.size == file.getSize()) {
+            return last.charset;
+        }
+        Charset charset = detectEncoding(file);
+        LAST_ENCODING.set(new DetectedEncoding(file.getId(), file.getSize(), charset));
+        return charset;
+    }
+
+    /** The encoding that was last detected by a thread. */
+    private static final class DetectedEncoding {
+
+        final long fileObjectId;
+        final long size;
+        final Charset charset;
+
+        DetectedEncoding(long fileObjectId, long size, Charset charset) {
+            this.fileObjectId = fileObjectId;
+            this.size = size;
+            this.charset = charset;
+        }
+    }
+
+    private static final ThreadLocal<DetectedEncoding> LAST_ENCODING = new ThreadLocal<>();
+
+    private static Charset detectEncoding(AbstractFile file) throws TskCoreException, IOException {
         // Encoding detection is hard. We use several libraries since the data passed in is often messy.
         // First try CharsetDetector (from Tika / ICU4J).
         // It is a rule-based detection approach.

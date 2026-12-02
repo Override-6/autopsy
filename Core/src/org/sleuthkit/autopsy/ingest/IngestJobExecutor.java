@@ -1325,6 +1325,47 @@ final class IngestJobExecutor {
      * events per analyzed file, which flooded the EDT during ingest of many
      * small files.
      */
+    /*
+     * The speed that the time left is told from: files analyzed per second,
+     * over the last seconds and not over the whole job, as the files of a disk
+     * are not all alike. Used by the thread that updates the bar.
+     */
+    private long rateSampleNanos = 0;
+    private long rateSampleProcessed = 0;
+    private double filesPerSecond = 0;
+
+    private void sampleFileRate(long processed) {
+        long now = System.nanoTime();
+        if (rateSampleNanos == 0) {
+            rateSampleNanos = now;
+            rateSampleProcessed = processed;
+            return;
+        }
+        double seconds = (now - rateSampleNanos) / 1e9;
+        if (seconds >= 10) {
+            double rate = Math.max(0, processed - rateSampleProcessed) / seconds;
+            filesPerSecond = (filesPerSecond == 0) ? rate : 0.7 * filesPerSecond + 0.3 * rate;
+            rateSampleNanos = now;
+            rateSampleProcessed = processed;
+        }
+    }
+
+    /**
+     * The text under the file ingest progress bar: how many files were analyzed
+     * of how many, and the time left.
+     */
+    private String fileCountDetail(long processed, long estimated) {
+        java.text.NumberFormat format = java.text.NumberFormat.getIntegerInstance();
+        if (estimated <= 0 || estimated < processed) {
+            return format.format(processed) + " files analyzed"; //NON-NLS
+        }
+        String text = format.format(processed) + "/" + format.format(estimated) + " files"; //NON-NLS
+        if (filesPerSecond > 0 && estimated > processed) {
+            text += ", about " + org.sleuthkit.autopsy.coreutils.ProgressText.duration(Math.round((estimated - processed) / filesPerSecond)) + " left"; //NON-NLS
+        }
+        return text;
+    }
+
     private void requestFileProgressBarUpdate() {
         if (!fileProgressBarUpdatePending.compareAndSet(false, true)) {
             return;
@@ -1334,18 +1375,14 @@ final class IngestJobExecutor {
             if (fileIngestProgressBar == null || jobCancelled) {
                 return;
             }
-            String currentFileName = "";
-            for (String name : filesInProgress.values()) {
-                currentFileName = name;
-                break;
-            }
             long processed = processedFiles.get();
             long estimated = estimatedFilesToProcess;
             if (estimated <= 0) {
                 // The number of files is not known yet, as when files are
                 // streamed in while the data source is added and it was not
-                // estimated: the bar shows the file, and not a percentage.
-                fileIngestProgressBar.progress(currentFileName);
+                // estimated: the bar shows the count, and not a percentage.
+                sampleFileRate(processed);
+                fileIngestProgressBar.progress(fileCountDetail(processed, 0));
                 return;
             }
             /*
@@ -1363,7 +1400,8 @@ final class IngestJobExecutor {
                 fileProgressBarTotal = (int) wanted;
                 fileIngestProgressBar.switchToDeterminate(fileProgressBarTotal);
             }
-            fileIngestProgressBar.progress(currentFileName, (int) Math.min(processed, fileProgressBarTotal));
+            sampleFileRate(processed);
+            fileIngestProgressBar.progress(fileCountDetail(processed, estimated), (int) Math.min(processed, fileProgressBarTotal));
         });
     }
 
