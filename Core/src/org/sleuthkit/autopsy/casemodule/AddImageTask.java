@@ -47,6 +47,7 @@ class AddImageTask implements Runnable {
     private final ImageDetails imageDetails;
     private final DataSourceProcessorProgressMonitor progressMonitor;
     private final AddDataSourceCallbacks addDataSourceCallbacks;
+    private final AddImageProgressCallbacks progressCallbacks;
     private final AddImageTaskCallback addImageTaskCallback;
     private boolean criticalErrorOccurred;
 
@@ -81,6 +82,7 @@ class AddImageTask implements Runnable {
         this.addDataSourceCallbacks = addDataSourceCallbacks;
         this.addImageTaskCallback = addImageTaskCallback;
         this.progressMonitor = progressMonitor;
+        this.progressCallbacks = new AddImageProgressCallbacks(addDataSourceCallbacks, progressMonitor);
         tskAddImageProcessLock = new Object();
     }
 
@@ -164,7 +166,7 @@ class AddImageTask implements Runnable {
      */
     private void runAddImageProcess(List<String> errorMessages) {
         try {
-            tskAddImageProcess.run(imageDetails.deviceId, imageDetails.image, imageDetails.sectorSize, this.addDataSourceCallbacks);
+            tskAddImageProcess.run(imageDetails.deviceId, imageDetails.image, imageDetails.sectorSize, this.progressCallbacks);
         } catch (TskCoreException ex) {
             logger.log(Level.SEVERE, String.format("Critical error occurred adding image %s", imageDetails.getImagePath()), ex); //NON-NLS
             criticalErrorOccurred = true;
@@ -285,9 +287,9 @@ class AddImageTask implements Runnable {
                     String currDir = tskAddImageProcess.currentDirectory();
                     if (currDir != null) {
                         if (!currDir.isEmpty()) {
-                            progressMonitor.setProgressText(
-                                    NbBundle.getMessage(this.getClass(), "AddImageTask.run.progress.adding",
-                                            currDir));
+                            String adding = NbBundle.getMessage(this.getClass(), "AddImageTask.run.progress.adding", currDir);
+                            String summary = progressCallbacks.getSummary();
+                            progressMonitor.setProgressText(summary == null ? adding : summary + "  " + adding);
                         }
                     }
                     /*

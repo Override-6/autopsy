@@ -47,6 +47,13 @@ class StreamingAddDataSourceCallbacks implements AddDataSourceCallbacks {
     }
 
     @Override
+    public void onProgress(long filesAdded, long estimatedFiles) {
+        if (estimatedFiles > 0 && !ingestStream.wasStopped()) {
+            ingestStream.setEstimatedFileCount(estimatedFiles);
+        }
+    }
+
+    @Override
     public void onFilesAdded(List<Long> fileObjectIds) {
         if (ingestStream.wasStopped()) {
             return;

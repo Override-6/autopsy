@@ -87,4 +87,9 @@ class IngestJobInputStream implements IngestStream {
     public synchronized boolean wasStopped() {
         return isStopped;
     }
+
+    @Override
+    public void setEstimatedFileCount(long estimate) {
+        ingestJob.setStreamedFilesEstimate(estimate);
+    }
 }

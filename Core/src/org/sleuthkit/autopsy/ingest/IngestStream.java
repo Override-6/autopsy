@@ -68,4 +68,14 @@ public interface IngestStream {
      * @return True if the ingest stream was stopped, false otherwise.
      */
     boolean wasStopped();
+
+    /**
+     * Tells the estimated number of files that are going to be added to the
+     * stream, so that the progress of the analysis can be shown as a percentage
+     * before all of the files are known. The estimate can be revised.
+     *
+     * @param estimate The estimated number of files.
+     */
+    default void setEstimatedFileCount(long estimate) {
+    }
 }

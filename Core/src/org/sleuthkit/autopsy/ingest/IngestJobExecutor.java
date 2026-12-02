@@ -84,6 +84,14 @@ final class IngestJobExecutor {
     private volatile IngestJobState jobState = IngestJobExecutor.IngestJobState.PIPELINES_STARTING_UP;
     private volatile long estimatedFilesToProcess = 0;
     private final AtomicLong processedFiles = new AtomicLong(0);
+    /*
+     * The total of work units that the file ingest progress bar was given, so
+     * that it is only given a new one when it changes.
+     */
+    @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
+    private int fileProgressBarTotal = 0;
+    @ThreadConfined(type = ThreadConfined.ThreadType.AWT)
+    private long fileProgressBarEstimate = 0;
     private volatile boolean currentDataSourceIngestModuleCancelled = false;
     private volatile boolean jobCancelled = false;
     private volatile IngestJob.CancellationReason cancellationReason = IngestJob.CancellationReason.NOT_CANCELLED;
@@ -479,8 +487,15 @@ final class IngestJobExecutor {
             IngestModuleTier currentTier = ingestModuleTiers.get(moduleTierIndex);
 
             if (currentTier.hasFileIngestModules()) {
+                // The count of the files is now exact. The files that were analyzed
+                // while they were streamed in are still counted.
+                long processedWhileStreaming = processedFiles.get();
                 estimateFilesToProcess();
-                switchFileIngestProgressBarToDeterminate();
+                processedFiles.set(processedWhileStreaming);
+                estimatedFilesToProcess = Math.max(estimatedFilesToProcess, processedWhileStreaming + 1);
+                if (usingNetBeansGUI && !jobCancelled) {
+                    requestFileProgressBarUpdate();
+                }
                 // We don't need to schedule file tasks here because they've already been
                 // added as the data source was being processed
             }
@@ -1251,7 +1266,8 @@ final class IngestJobExecutor {
                     }
                 });
                 if (useDeterminateMode) {
-                    fileIngestProgressBar.start((int) estimatedFilesToProcess);
+                    fileProgressBarTotal = (int) Math.min(Integer.MAX_VALUE, estimatedFilesToProcess);
+                    fileIngestProgressBar.start(fileProgressBarTotal);
                 } else {
                     fileIngestProgressBar.start();
                 }
@@ -1318,23 +1334,53 @@ final class IngestJobExecutor {
             if (fileIngestProgressBar == null || jobCancelled) {
                 return;
             }
-            /*
-             * If processedFiles exceeds estimatedFilesToProcess, i.e., the max
-             * work units set for the progress bar, the progress bar will go
-             * into an infinite loop throwing IllegalArgumentExceptions in the
-             * EDT (NetBeans bug). This can be done without guarding
-             * processedFiles and estimatedFilesToProcess with the same lock
-             * because estimatedFilesToProcess does not change after it is used
-             * to switch the progress bar to determinate mode.
-             */
-            long workUnits = Math.min(processedFiles.get(), estimatedFilesToProcess);
             String currentFileName = "";
             for (String name : filesInProgress.values()) {
                 currentFileName = name;
                 break;
             }
-            fileIngestProgressBar.progress(currentFileName, (int) workUnits);
+            long processed = processedFiles.get();
+            long estimated = estimatedFilesToProcess;
+            if (estimated <= 0) {
+                // The number of files is not known yet, as when files are
+                // streamed in while the data source is added and it was not
+                // estimated: the bar shows the file, and not a percentage.
+                fileIngestProgressBar.progress(currentFileName);
+                return;
+            }
+            /*
+             * The total of work units of the bar must not be less than the
+             * work units done, or the bar does not show the real progress,
+             * and a total that is too low, as an estimate of the number of
+             * files can be, would leave the bar full. So the total follows the
+             * work when it gets close to it: it grows by a tenth, and the
+             * percentage and the time left that the bar shows go on from there.
+             */
+            long wanted = Math.min(Integer.MAX_VALUE, Math.max(estimated, processed + processed / 10 + 10));
+            if (fileProgressBarTotal == 0 || estimated != fileProgressBarEstimate
+                    || wanted > fileProgressBarTotal && processed >= fileProgressBarTotal - fileProgressBarTotal / 50) {
+                fileProgressBarEstimate = estimated;
+                fileProgressBarTotal = (int) wanted;
+                fileIngestProgressBar.switchToDeterminate(fileProgressBarTotal);
+            }
+            fileIngestProgressBar.progress(currentFileName, (int) Math.min(processed, fileProgressBarTotal));
         });
+    }
+
+    /**
+     * Gives the estimate of the number of files of the data source that is
+     * being added in streaming mode, which makes the file ingest progress bar
+     * show a percentage before all of the files are known.
+     *
+     * @param estimate The estimated number of files.
+     */
+    void setStreamedFilesEstimate(long estimate) {
+        if (estimate > estimatedFilesToProcess && jobState == IngestJobState.ACCEPTING_STREAMED_CONTENT_AND_ANALYZING) {
+            estimatedFilesToProcess = estimate;
+            if (usingNetBeansGUI && !jobCancelled) {
+                requestFileProgressBarUpdate();
+            }
+        }
     }
 
     /**

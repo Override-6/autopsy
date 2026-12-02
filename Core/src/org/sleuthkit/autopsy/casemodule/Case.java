@@ -2511,10 +2511,11 @@ public class Case {
                 if (dataSource == null) {
                     throw new CaseActionException(Bundle.Case_exceptionMessage_dataSourceNotFound());
                 }
-                SleuthkitCaseAdminUtil.deleteDataSource(this.caseDb, dataSourceObjectID);
+                SleuthkitCaseAdminUtil.deleteDataSource(this.caseDb, dataSourceObjectID, new DataSourceDeletionProgressDisplay(progressIndicator));
             } catch (TskDataException | TskCoreException ex) {
                 throw new CaseActionException(Bundle.Case_exceptionMessage_errorDeletingDataSourceFromCaseDb(), ex);
             }
+            progressIndicator.switchToIndeterminate("Removing the data source from the text index...");
             try {
                 this.caseServices.getKeywordSearchService().deleteDataSource(dataSourceObjectID);
             } catch (KeywordSearchServiceException ex) {

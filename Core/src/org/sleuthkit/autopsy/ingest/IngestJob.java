@@ -161,6 +161,19 @@ public final class IngestJob {
     }
 
     /**
+     * Tells the ingest job the estimated number of files of the data source
+     * that is being added, if it is running in streaming ingest mode.
+     *
+     * @param estimate The estimated number of files.
+     */
+    void setStreamedFilesEstimate(long estimate) {
+        IngestJobExecutor executor = ingestModuleExecutor;
+        if (ingestMode == Mode.STREAMING && executor != null) {
+            executor.setStreamedFilesEstimate(estimate);
+        }
+    }
+
+    /**
      * Adds a set of files to this ingest job, if it is running in streaming
      * ingest mode.
      *
