@@ -37,9 +37,15 @@ import org.sleuthkit.autopsy.coreutils.Logger;
 final class FileResultsWriter {
 
     private static final Logger logger = Logger.getLogger(FileResultsWriter.class.getName());
-    private static final int QUEUE_CAPACITY = 2000;
+    private static final int QUEUE_CAPACITY = 20000;
     private static final int MAX_FILES = 500;
     private static final int MAX_RESULTS = 100;
+    // When many are waiting, as when the case database is busy with another
+    // writer (the data source being added in streaming mode), a writer that
+    // gets its turn saves much more at once, and so does not leave the file
+    // threads waiting for the next turn.
+    private static final int MAX_FILES_BACKLOG = 5000;
+    private static final int MAX_RESULTS_BACKLOG = 5000;
     private static final long MAX_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
     private static final long IDLE_SECONDS = 10;
 
@@ -138,6 +144,9 @@ final class FileResultsWriter {
         List<FileFindings> batch = new ArrayList<>();
         CountDownLatch flushRequest = null;
         int results = 0;
+        boolean backlog = queue.size() >= MAX_FILES;
+        int maxFiles = backlog ? MAX_FILES_BACKLOG : MAX_FILES;
+        int maxResults = backlog ? MAX_RESULTS_BACKLOG : MAX_RESULTS;
         long deadline = System.nanoTime() + MAX_WAIT_NANOS;
         Item item = first;
         while (item != null) {
@@ -147,7 +156,7 @@ final class FileResultsWriter {
             }
             batch.add(item.findings);
             results += item.findings.getArtifacts().size();
-            if (batch.size() >= MAX_FILES || results >= MAX_RESULTS) {
+            if (batch.size() >= maxFiles || results >= maxResults) {
                 break;
             }
             try {
