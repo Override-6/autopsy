@@ -448,9 +448,146 @@ so the settings were reverted and no figure is given for them.
 would take hours and the disk space of the index. No comparison of times is
 given for this workload.
 
+## 17. File choosers took 12 seconds per click
+
+**Symptom.** In the desktop application, the "Browse" buttons and every file
+chooser were very slow to open and to move through: a click on a folder froze
+the window for many seconds.
+
+**Cause.** Thread dumps of the running application showed the event thread
+waiting for the single "Swing-Shell" thread of the JDK, which was inside
+`Win32ShellFolder2.getLinkLocation`. The JDK does that work only when a security
+manager is installed, and the NetBeans platform installs one. With it, each time
+a chooser changes folder, the chooser lists the Desktop and resolves every
+shortcut on it, one call at a time, on the event thread. In a test program with
+a security manager that allows everything, the same click took about 12,200 ms
+with the standard chooser and 2 ms without the shell folders. The documented
+`UIManager` key `FileChooser.useShellFolder` has no effect here; the JDK looks at
+the client property of each chooser.
+
+**Change.** `FastFileChooserUI` is installed once when the application starts
+and is the factory of the user interface of all file choosers. It sets the
+property on the chooser and then asks the JDK for the user interface of the look
+and feel, so the dialog looks the same. The 40 or so places that make a
+`JFileChooser` need no change, and neither do choosers that are made later.
+
+**Cost.** The chooser does not show some virtual places of Windows (such as the
+control panel) and the special icons of system folders. Real folders and files
+are shown as before.
+
+**Replacing jars needs one more step.** NetBeans keeps a cache of the classes
+of the modules in `%LOCALAPPDATA%\autopsy\Cache\dev`. A jar that is replaced in
+the installation is not noticed, and the application keeps running the old
+classes. Delete `all-*.dat`, `package-attrs.dat`, `localeVariants` and the
+`lastModified` folder there after changing a jar; the next start is slower once.
+
+## 18. Jar files were opened again and again
+
+A profile of the start of a run (Java Flight Recorder) showed about half of the
+processor samples in `JarFile` and `ZipFile` code called from the NetBeans class
+loader. It keeps at most 300 jar files open and closes the least used when it
+needs another; the installation has 1,064 jars, so jars (some with many
+thousands of entries) were closed and read again. `etc/autopsy.conf` now sets
+`org.netbeans.JarClassLoader.limit_fd=2000`.
+
+**Not measured.** The effect on the time to start has not been measured; the one
+attempt was disturbed by a desktop session. The change only affects how long jar
+files stay open.
+
+## 19. Ingest while the data source is still being added
+
+The desktop application starts ingest "in file streaming mode": the files that
+have been added are analyzed while the rest are still being added to the case
+database. The headless runs of this document add everything first. In one desktop
+run of the same image the add took 2:40 (0:50 in the headless run) and the whole
+run 6:20, more than the sum of the two steps done one after the other (about
+3:23).
+
+**Cause.** A SQLite case database has one writer at a time. The thread that adds
+files wrote 10,000 files per transaction, and the thread that saves the results
+of ingest saved at most 500 files per turn, from a queue of 2,000. The lock of
+the case database is fair, so they took turns, ingest could save a small part of
+what 20 threads produced, the file threads waited for a full queue, and the
+processor was used by 3 cores of 20.
+
+**Change.**
+- The queue of the writer of the results holds 20,000 files and, when many are
+  waiting, a turn saves up to 5,000 files.
+- While files are added, the writer of the Sleuth Kit saves a batch in
+  transactions of 2,000 files, instead of one of 10,000, when other threads wait
+  for the case database
+  ([Sleuth Kit document](https://github.com/Override-6/sleuthkit/blob/develop-4.1x/docs/performance-fork.md)).
+  Without waiting threads nothing changes.
+
+**Measured.** With a thread that asks for the lock of the case database all of
+the time, the add took 49 to 59 s and the other thread got about 90 turns per
+second with both the old and the new batch size, so that test shows no gain from
+the smaller batches. The effect on a complete desktop run has **not** been
+measured again.
+
+## 20. Deleting a data source took hours
+
+**Symptom.** Removing a data source of 714,000 files froze the application, with
+a progress dialog that only shows a moving marker, for hours.
+
+**Cause.** The delete is a single statement that deletes the data source object,
+and SQLite follows the foreign keys with `ON DELETE CASCADE` one deleted row at a
+time. The table of the events of the timeline (1.3 million rows) refers to the
+descriptions of the events (335,000 rows) through a column that has no index of
+its own (the only index that has it has it second). For each description that was
+deleted, SQLite read the whole table of events: about 450 billion rows.
+
+**Change.** In the Sleuth Kit ([document](https://github.com/Override-6/sleuthkit/blob/develop-4.1x/docs/performance-fork.md)):
+the missing indexes of foreign keys are made for the time of the transaction,
+and the data source is deleted in steps. `Case.deleteDataSource` shows the stage
+and, for the files, a percentage and the time left.
+
+| Way of deleting | Time |
+|---|---|
+| One statement, as before | not finished after 10 minutes (stopped) |
+| One statement, with the temporary indexes | 162 s |
+| In steps, with the temporary indexes | 73 to 78 s |
+
+The case database that is left is the same, table by table, for the two ways
+that finished, and passes the integrity check.
+
+## 21. Progress bars that show real progress
+
+- **Adding a data source.** The bar showed only a moving marker. The Sleuth Kit
+  now reports the files that were added and a projection of how many there will
+  be. The number of inodes of the file system is not that number (305,000 inodes
+  gave 715,000 files, with alternate streams, system files and unallocated
+  space), so the projection is the number of files per inode seen so far, for all
+  of the inodes. In a run of 46 s the percentages were 14, 34, 48, 59, 68, 78, 91
+  and 96, and the final projection was 4 % above the real number. The text shows
+  the percentage, the counts and the time left.
+- **Analyzing files.** The bar went to 1 % and then the analysis ended. In
+  streaming mode its total was set once, to 0 while the number of files was not
+  known, NetBeans ignores progress beyond the total ("Cannot process more work
+  than scheduled" in the log), and the count of analyzed files was reset when the
+  data source was received. The total now follows the work: the projection while
+  files are being added, the exact count afterwards, and a total that grows when
+  the work gets close to it. The estimate of the time left is the one of
+  NetBeans, from the percentage and the time.
+- **Deleting a data source.** See section 20.
+
+A bar of the analysis of the data source can still stay at the same value for a
+long time: Recent Activity counts finished extractors, each the same, and two of
+them (the registry and Chromium) took 135 s and 61 s of 139 s in one run. Weights
+per extractor have not been added.
+
 ## Known issues
 
 - Module run times of data source modules that run at the same time can be
   listed under each other's names (seen for the integrity check).
 - A failure inside a report module is only logged, so a headless run can still
   report success.
+- The texts of the new progress displays (adding a data source, deleting one)
+  are in English and are not in the resource bundles, so they are not
+  translated.
+- The effect of the changes of sections 18 and 19 on a complete desktop run has
+  not been measured; the benchmark of section 7 is headless.
+- The changes were tried in an installation whose jars were replaced by the
+  compiled classes, with unit tests for the new classes
+  (`ProgressTextTest`, `FileResultsWriterTest`, `FastFileChooserUITest`); a
+  complete clean build of the project has not been part of that.
