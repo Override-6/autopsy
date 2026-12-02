@@ -47,6 +47,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.logging.Level;
@@ -2063,6 +2064,19 @@ public class Server {
         private AtomicBoolean skipIndexing = new AtomicBoolean(false);
         
         private final ScheduledThreadPoolExecutor periodicTasksExecutor;
+
+        /*
+         * Batches of documents are sent to Solr by a few sender threads, so that
+         * the ingest thread that fills a batch goes on with the next file while Solr
+         * indexes it, instead of waiting for the answer of the server. When all the
+         * senders are busy and the queue is full, the ingest thread sends its batch
+         * itself, which limits the memory used by batches that wait.
+         */
+        private static final int NUM_BATCH_SENDER_THREADS = 4;
+        private static final int MAX_QUEUED_BATCHES = 8;
+        private final ThreadPoolExecutor batchSenders;
+        private final java.util.Queue<java.util.concurrent.Future<?>> pendingBatches = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        private volatile KeywordSearchModuleException batchSendFailure = null;
         private static final long PERIODIC_BATCH_SEND_INTERVAL_MINUTES = 10;
         private static final int NUM_BATCH_UPDATE_RETRIES = 10;
         private static final long SLEEP_BETWEEN_RETRIES_MS = 10000; // 10 seconds
@@ -2094,6 +2108,11 @@ public class Server {
             maxBufferSize = org.sleuthkit.autopsy.keywordsearch.UserPreferences.getDocumentsQueueSize();
             logger.log(Level.INFO, "Using Solr document queue size = {0}", maxBufferSize); //NON-NLS
             buffer = new ArrayList<>(maxBufferSize);
+            batchSenders = new ThreadPoolExecutor(NUM_BATCH_SENDER_THREADS, NUM_BATCH_SENDER_THREADS, 30, TimeUnit.SECONDS,
+                    new java.util.concurrent.LinkedBlockingQueue<>(MAX_QUEUED_BATCHES),
+                    new ThreadFactoryBuilder().setNameFormat("solr-batch-sender-%d").setDaemon(true).build(), //NON-NLS
+                    new ThreadPoolExecutor.CallerRunsPolicy());
+            batchSenders.allowCoreThreadTimeOut(true);
             periodicTasksExecutor = new ScheduledThreadPoolExecutor(1, new ThreadFactoryBuilder().setNameFormat("periodic-batched-document-task-%d").build()); //NON-NLS
             periodicTasksExecutor.scheduleWithFixedDelay(new SendBatchedDocumentsTask(), PERIODIC_BATCH_SEND_INTERVAL_MINUTES, PERIODIC_BATCH_SEND_INTERVAL_MINUTES, TimeUnit.MINUTES);
         }
@@ -2184,6 +2203,8 @@ public class Server {
 
             try {
                 sendBufferedDocs(clone);
+                // the batches that are on their way must be in the index before it is committed
+                awaitPendingBatches();
             } catch (KeywordSearchModuleException ex) {
                 throw new SolrServerException(NbBundle.getMessage(this.getClass(), "Server.commit.exception.msg"), ex);
             }
@@ -2299,7 +2320,55 @@ public class Server {
             }
             
             // send the cloned list to Solr
-            sendBufferedDocs(clone);
+            sendBatch(clone);
+        }
+
+        /**
+         * Sends a batch of documents on a sender thread. If a batch sent earlier
+         * failed, the failure is thrown here, to the thread that adds the next
+         * document, as it was when the thread that filled a batch sent it.
+         */
+        private void sendBatch(List<SolrInputDocument> batch) throws KeywordSearchModuleException {
+            throwBatchSendFailure();
+            pendingBatches.add(batchSenders.submit(() -> {
+                try {
+                    sendBufferedDocs(batch);
+                } catch (KeywordSearchModuleException ex) {
+                    batchSendFailure = ex;
+                }
+            }));
+            // forget the batches that are done
+            java.util.concurrent.Future<?> head;
+            while ((head = pendingBatches.peek()) != null && head.isDone()) {
+                pendingBatches.remove(head);
+            }
+        }
+
+        private void throwBatchSendFailure() throws KeywordSearchModuleException {
+            KeywordSearchModuleException failure = batchSendFailure;
+            if (failure != null) {
+                batchSendFailure = null;
+                throw failure;
+            }
+        }
+
+        /**
+         * Waits until all batches that were handed to the sender threads have
+         * been sent to Solr.
+         */
+        private void awaitPendingBatches() throws KeywordSearchModuleException {
+            java.util.concurrent.Future<?> batch;
+            while ((batch = pendingBatches.poll()) != null) {
+                try {
+                    batch.get();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new KeywordSearchModuleException(NbBundle.getMessage(this.getClass(), "Server.addDocBatch.exception.msg"), ex); //NON-NLS
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    throw new KeywordSearchModuleException(NbBundle.getMessage(this.getClass(), "Server.addDocBatch.exception.msg"), ex); //NON-NLS
+                }
+            }
+            throwBatchSendFailure();
         }
         
         /**
@@ -2429,6 +2498,14 @@ public class Server {
                 // stop the periodic batch update task. If the task is already running, 
                 // allow it to finish.
                 ThreadUtils.shutDownTaskExecutor(periodicTasksExecutor);
+
+                // batches that are still on their way are sent before the core is closed
+                try {
+                    awaitPendingBatches();
+                } catch (KeywordSearchModuleException ex) {
+                    logger.log(Level.WARNING, "A document batch could not be sent to Solr before the collection was closed", ex); //NON-NLS
+                }
+                batchSenders.shutdown();
 
                 // We only unload cores for "single-user" cases.
                 if (this.caseType == CaseType.MULTI_USER_CASE) {

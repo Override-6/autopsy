@@ -159,7 +159,10 @@ final class TikaTextExtractor implements TextExtractor {
     private static final String TESSERACT_DIR_NAME = "Tesseract-OCR"; //NON-NLS
     private static final String TESSERACT_EXECUTABLE = "tesseract.exe"; //NON-NLS
     private static final File TESSERACT_PATH = locateTesseractExecutable();
-    private String languagePacks = formatLanguagePacks(PlatformUtil.getOcrLanguagePacks());
+    // The language packs set by the extraction settings. When not set, the packs found in the
+    // folder are used, listed when OCR is configured: listing a folder for every file that is
+    // extracted, whether OCR is used or not, was a large part of the time of this class.
+    private String languagePacks = null;
     private static final String TESSERACT_OUTPUT_FILE_NAME = "tess_output"; //NON-NLS
 
     // documents where OCR is performed
@@ -306,7 +309,7 @@ final class TikaTextExtractor implements TextExtractor {
             // coming from https://cwiki.apache.org/confluence/pages/viewpage.action?pageId=109454096#TikaOCR-OverridingDefaultConfiguration
             ocrConfig.getOtherTesseractConfig().put("tessdataPath", PlatformUtil.getOcrLanguagePacksPath());
             ocrConfig.getOtherTesseractConfig().put("tesseractPath", tesseractFolder);
-            ocrConfig.setLanguage(languagePacks);
+            ocrConfig.setLanguage(getLanguagePacks());
             parseContext.set(TesseractOCRConfig.class, ocrConfig);
 
             // Configure how Tika handles OCRing PDFs
@@ -400,7 +403,7 @@ final class TikaTextExtractor implements TextExtractor {
                     String.format("\"%s\"", outputFilePath),
                     "--tessdata-dir", PlatformUtil.getOcrLanguagePacksPath(),
                     //language pack command flag
-                    "-l", languagePacks);
+                    "-l", getLanguagePacks());
 
             //If the ProcessTerminator was supplied during 
             //configuration apply it here.
@@ -571,6 +574,13 @@ final class TikaTextExtractor implements TextExtractor {
      *
      * @return String of all language packs available for Tesseract to use
      */
+    private String getLanguagePacks() {
+        if (languagePacks != null) {
+            return languagePacks;
+        }
+        return formatLanguagePacks(PlatformUtil.getOcrLanguagePacks());
+    }
+
     private static String formatLanguagePacks(List<String> languagePacks) {
         return String.join("+", languagePacks);
     }

@@ -35,7 +35,7 @@ final class UserPreferences {
     private static final String INDEXING_NUM_THREADS = "IndexingNumThreads"; //NON-NLS
     private static final String SOLR_CONNECTION_TIMEOUT_MS = "SolrConnectionTimeoutMs"; //NON-NLS
     private static final int DEFAULT_CONNECTION_TIMEOUT_MS = 0; // unlimited
-    private static final int DEFAULT_INDEXING_DOC_QUEUE_SIZE = 30; //NON-NLS
+    private static final int DEFAULT_INDEXING_DOC_QUEUE_SIZE = 100; //NON-NLS
 
     // Prevent instantiation.
     private UserPreferences() {
