@@ -50,6 +50,7 @@ import org.sleuthkit.autopsy.actions.IngestRunningCheck;
 import org.sleuthkit.autopsy.casemodule.Case;
 import static org.sleuthkit.autopsy.core.UserPreferences.SETTINGS_PROPERTIES;
 import org.sleuthkit.autopsy.corelibs.OpenCvLoader;
+import org.sleuthkit.autopsy.coreutils.FastFileChooserUI;
 import org.sleuthkit.autopsy.coreutils.Logger;
 import org.sleuthkit.autopsy.coreutils.MessageNotifyUtil;
 import org.sleuthkit.autopsy.coreutils.ModuleSettings;
@@ -407,6 +408,11 @@ public class Installer extends ModuleInstall {
         ensurePythonModulesFolderExists();
         ensureClassifierFolderExists();
         ensureOcrLanguagePacksFolderExists();
+
+        if (!GraphicsEnvironment.isHeadless() && RuntimeProperties.runningWithGUI()) {
+            // All the file choosers of the application, see the class.
+            FastFileChooserUI.install();
+        }
 
         if (!GraphicsEnvironment.isHeadless()) {
             initJavaFx();
