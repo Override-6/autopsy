@@ -411,6 +411,43 @@ is still made in every case.
 **Measured.** The case opens at 29 s instead of 41 s. The complete run took 249 s,
 against 267 s. The case contents are the same, and the error is gone.
 
+## 16. Keyword Search
+
+Keyword search was turned off in the runs above. With it on, the same image (filter
+"All Files and Directories", so without unallocated space) builds a Solr index of
+about 25 GB. This is a different workload from the table in section 7, so its
+figures are not comparable with it.
+
+**Regular expressions.** The default lists (email address, URL, credit card number)
+are Java regular expressions that the engine tries at every position of the
+text. For a position inside a long word it reads to the end of the word and
+back, so the time grows with the square of the length of the words. A match
+always contains something cheap to find: an "@", "://" or "www.", or twelve
+digits. The same compiled expression is now only run around those anchors
+(`FastRegexSearch`), so it finds the same matches. On the text of the image,
+email addresses were found 200 times faster, URLs 45 times and credit card numbers
+15 times. The hits were compared with the old code on the same files (equal), and
+the new code was compared with the old one on random and adversarial text.
+
+**OCR.** The folder of OCR language packs was listed for every file, also for
+files that are not images. It is now listed when it is needed.
+
+**Sending to Solr.** Batches of documents are sent by four threads with a bounded
+queue, and the file threads wait only when the queue is full. The run time did not
+change measurably (14:16 and 14:03 in the two runs), because after these
+changes the file threads and the senders wait for Solr.
+
+**Not solved.** Solr is the limit: it uses about one processor while the file
+threads wait for it, the processor use of the run averages 57 %, and closing the
+case takes about 4 more minutes while Solr finishes merging segments. A run with
+other merge settings (more segments per merge, 8 merge threads, no I/O throttle)
+failed: Solr refused the documents after about 12 minutes and the index was empty,
+so the settings were reverted and no figure is given for them.
+
+**Base.** The upstream version was not run with keyword search on this image: it
+would take hours and the disk space of the index. No comparison of times is
+given for this workload.
+
 ## Known issues
 
 - Module run times of data source modules that run at the same time can be
