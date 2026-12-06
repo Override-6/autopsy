@@ -338,6 +338,14 @@ final class PhotoRecCarverFileIngestModule implements AnalyzingFileIngestModule 
 
             // Add environment variable to force PhotoRec to run with the same permissions Autopsy uses
             processAndSettings.environment().put("__COMPAT_LAYER", "RunAsInvoker"); //NON-NLS
+
+            // PhotoRec starts its text screen from the terminfo files that sit next to the
+            // executable. Without these two variables it first looks in the system's
+            // terminfo, fails, and sleeps 2 seconds (idle) before retrying in its own
+            // folder. That was about 2 s of waiting for each of the many small
+            // unallocated space files it is run on.
+            processAndSettings.environment().put("TERMINFO_DIRS", executableFile.getParentFile().getAbsolutePath()); //NON-NLS
+            processAndSettings.environment().put("TERM", "cygwin"); //NON-NLS
             processAndSettings.redirectErrorStream(true);
             processAndSettings.redirectOutput(Redirect.appendTo(log));
 
