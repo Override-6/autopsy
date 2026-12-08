@@ -4,7 +4,8 @@
     fork on Windows (x64).
 
 .DESCRIPTION
-    1. Clones the patched Sleuth Kit (branch develop-4.1x).
+    1. Clones the patched Sleuth Kit (branch develop-4.1x), or updates the
+       clone of an earlier run.
     2. Builds libtsk_jni.dll with MSBuild.
     3. Takes the Sleuth Kit jars and third party native libraries from the
        official Autopsy release (downloaded if not supplied).
@@ -75,6 +76,11 @@ New-Item -ItemType Directory -Force $downloads | Out-Null
 if (-not (Test-Path (Join-Path $tsk '.git'))) {
     Write-Host "Cloning $Repository ($Branch)..."
     Invoke-Checked 'git clone' { git clone --depth 1 --branch $Branch $Repository $tsk }
+} else {
+    # An earlier build left a clone: bring it up to date, or the new Autopsy
+    # would be built with the old Sleuth Kit.
+    Write-Host "Updating $tsk..."
+    Invoke-Checked 'git pull' { git -C $tsk pull --ff-only }
 }
 
 # --- 2. Native build --------------------------------------------------------

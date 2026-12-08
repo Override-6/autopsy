@@ -34,6 +34,16 @@ release (about 1.25 GB download) and produces the application in `dist\`.
 Downloads stay in `.build\`. Expect roughly 15 GB of free disk space to be
 needed and a first build of 20 minutes or more.
 
+To update an existing build, close Autopsy, then:
+
+```powershell
+git pull
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -RebuildSleuthKit
+```
+
+`-RebuildSleuthKit` also fetches the latest patched Sleuth Kit. Without it, the
+one prepared by the first build is used again.
+
 Linux and macOS: the Java changes are not platform specific, but the build
 scripts are Windows only and this fork has not been tested there.
 
@@ -53,6 +63,22 @@ and the exit code is 0 on success. Options are those of Autopsy's command line
 ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
 `--listAllDataSources`, `--listAllIngestProfiles`). Without a report profile,
 `--generateReports` saves a default one: an HTML report of all results.
+
+## How the Sleuth Kit fork is used
+
+`build.ps1` runs
+[`Tools\build-from-source\setup-tsk.ps1`](Tools/build-from-source/setup-tsk.ps1),
+which:
+
+1. clones [Override-6/sleuthkit](https://github.com/Override-6/sleuthkit/tree/develop-4.1x),
+   branch `develop-4.1x`, into `.build\tsk\sleuthkit`;
+2. builds its native library, `libtsk_jni.dll`;
+3. takes `sleuthkit-4.15.0.jar` and the third party libraries from the official
+   Autopsy 4.23.1 release;
+4. compiles the fork's Java code and puts it, with the new DLL, into that jar.
+
+The Autopsy build then uses the folder as `TSK_HOME`. It is the tip of that
+branch at the time of the build: there is no submodule or pinned commit.
 
 ## What changed
 
@@ -83,6 +109,16 @@ ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
   Gallery's database without the desktop application.
 - The file type detector asks Tika about a file's byte patterns once, not twice
   (same types, less processor time).
+- Keyword search runs the default regular expressions only where a match can
+  start, and sends documents to Solr on separate threads. Solr remains the
+  limit, so the run time of the test did not change measurably.
+- HEIC/HEIF pictures are converted to JPEG when a viewer needs one, not during
+  ingest. The JPEG copies are no longer added to the case as derived files.
+- Central repository entries are written by a thread of their own, and results
+  are saved in smaller transactions.
+- PhotoRec no longer waits 2 s every time it starts.
+- A malware scanner without a license switches itself off instead of cancelling
+  the whole ingest job.
 
 **Module interface**
 - File ingest modules can report their findings instead of writing them
@@ -96,6 +132,10 @@ ingest (`--runIngest[=PROFILE]`, `--generateReports[=PROFILE]`,
 - Adding an image to a case uses bulk inserts, a writer thread and larger
   transactions.
 - Finding a file by name, which Recent Activity does often, uses an index.
+- Files of APFS (macOS) images are read by several threads instead of one:
+  about twice as fast in a read test. A complete analysis was not compared.
+- Deleting a data source of 714,000 files takes about 75 s; it was not finished
+  after 10 minutes before.
 
 How these problems were found, with measurements:
 [docs/performance-fork.md](docs/performance-fork.md) and
@@ -104,6 +144,10 @@ How these problems were found, with measurements:
 **Interface**
 - Fewer queries when browsing the tree, coalesced refreshes during ingest, a
   listener leak fixed, smaller default result pages.
+- File choosers on Windows no longer freeze the window for seconds. In exchange,
+  they do not show virtual places such as the control panel.
+- Progress bars for adding, analyzing and deleting show how far the work is.
+- An Image tab shows the picture of an image file.
 
 **Fixes**
 - Registry and shell bag times shifted by the local UTC offset; jump list
@@ -139,7 +183,8 @@ release, not a clean build.
 ## Status
 
 Experimental. The upstream unit tests have not been run against these changes.
-Verify important results before relying on them.
+The table above dates from before the latest changes and covers an NTFS image,
+without keyword search. Verify important results before relying on them.
 
 ## License
 
